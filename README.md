@@ -4,6 +4,38 @@
 
 单页 Web 前端 + Python 采集服务，除 Python 运行时外无需数据库、无需额外前端依赖；浏览器打开即可实时查看整线各站点的 0/1 矩形波、节拍、等待、OEE、报警与产量。
 
+## 界面截图
+
+### 实时波形主界面（亮色线条主题）
+
+![实时波形主界面 - 亮色线条主题](docs/images/main-light.png)
+
+| 暗色线条主题 | 填充色块主题 |
+|---|---|
+| ![暗色线条主题](docs/images/main-dark.png) | ![填充色块主题](docs/images/main-fill.png) |
+
+### 报警实时监控
+
+![报警实时显示 - 红色阴影与报警名称](docs/images/alarm-realtime.png)
+
+![报警悬停提示 - 等待时长](docs/images/alarm-tooltip.png)
+
+### 统计页面
+
+| 工作时长 | 等待时长 |
+|---|---|
+| ![工作时长统计](docs/images/stats-work.png) | ![等待时长统计](docs/images/stats-wait.png) |
+| **分站 OEE** | **报警统计** |
+| ![分站OEE](docs/images/stats-oee.png) | ![报警统计](docs/images/stats-alarm.png) |
+
+### 配置与权限
+
+| 配置弹窗 | 修改配置需登录 |
+|---|---|
+| ![配置页面](docs/images/settings.png) | ![配置修改需登录](docs/images/login.png) |
+
+> 截图来自实际运行界面（示例数据）。
+
 ## 功能特性
 
 - **实时波形**：站点 / 设备（通道）竖向排列；同一气缸的开始/结束信号合并为一条线（绿色=工作，蓝色=等待）；横轴为系统时间自动跟随，可无限横向缩放；所有跳变标注 `HH:MM:SS`；休息时段灰底标记
@@ -104,7 +136,8 @@ ct-cycle-monitor/
 │   └── run_dev.bat            Windows 一键启动（开发）
 ├── docs/
 │   ├── USER_GUIDE.md          操作手册
-│   └── DESIGN.md              架构、协议、数据模型与可靠性设计
+│   ├── DESIGN.md              架构、协议、数据模型与可靠性设计
+│   └── images/                界面截图
 ├── examples/
 │   └── config.example.json    配置结构示例（占位 IP / 变量名）
 ├── scripts/
