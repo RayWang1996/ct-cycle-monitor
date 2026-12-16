@@ -1,0 +1,31 @@
+{
+  "logging": {
+    "retentionDays": 2,
+    "debounceMs": 20
+  },
+  "stats": {
+    "minCycleSec": 2
+  },
+  "breaks": [
+    "10:30-10:35",
+    "15:30-15:35"
+  ],
+  "auth": {
+    "username": "王瑞祥"
+  },
+  "web": {
+    "host": "127.0.0.1",
+    "port": 8765
+  },
+  "opcua": {
+    "port": 4840,
+    "publishingIntervalMs": 100
+  },
+  "line": {
+    "idealCycleSec": 360.0,
+    "yieldPct": 100.0,
+    "startTime": "08:30",
+    "endTime": "20:00"
+  },
+  "stations": []
+}

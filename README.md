@@ -1,0 +1,149 @@
+# CT Cycle Monitor · CT 节拍波形监视
+
+> 面向产线的 CT（Cycle Time）节拍实时监视与效率分析工具：**OPC UA 只读采集 → 纯文本按天日志 → 浏览器实时波形 / 报警监控 / 节拍统计 / Excel 报表**。
+
+单页 Web 前端 + Python 采集服务，除 Python 运行时外无需数据库、无需额外前端依赖；浏览器打开即可实时查看整线各站点的 0/1 矩形波、节拍、等待、OEE、报警与产量。
+
+## 功能特性
+
+- **实时波形**：站点 / 设备（通道）竖向排列；同一气缸的开始/结束信号合并为一条线（绿色=工作，蓝色=等待）；横轴为系统时间自动跟随，可无限横向缩放；所有跳变标注 `HH:MM:SS`；休息时段灰底标记
+- **左侧信息**：名称（点击可改名）→ 日产量 → 已工作/已等待计时 → 状态徽标；站点当前报警时计时变为红色「报警中」计时
+- **整线指标**：上线数量、下线数量、今日运行时长（自动扣除固定休息 + 关灯休息）、整线 OEE、瓶颈站点
+- **报警监控**：红色半透明阴影定位报警区间并标注报警名称；悬停显示所在状态段时长；报警统计（分站次数 / 累计时长 / 报警中 / 按变量最近触发）
+- **统计页**：工作时长 / 等待时长 / 分站 OEE / 报警统计四个标签页，每站折线图逐点标数值，点击站名展开明细；横轴按天分块仅展开上班时段
+- **图片导出**：整页导出 PNG，可选当前视野 / 当天上班时段 / 当天全部 / 当天全天画布，支持 1× / 2× / 3× 宽度
+- **Excel 报表**：一键导出 9 个 Sheet（总览 / 通道统计明细 / 产量统计 / 等待时间统计 / 分站 OEE / 周期明细 / 用时分布 / 时段趋势 / 口径与配置，含内嵌图表）
+- **配置与权限**：网页内维护站点/通道/运行时长信号/整线参数/日志策略；OPC UA 变量树选择（⋯）自动填入变量名与成员；PBKDF2-SHA256 密码哈希 + 管理员 / 工程师 / 操作员三级权限
+- **可靠性**：OPC UA 断线自动重连、重启种子状态对齐、每 5 秒全量读值周期对账（补齐订阅漏通知）、日志按天轮转与自动清理
+- **主题**：暗色线条 / 亮色线条 / 填充色块三种主题，一键切换并记住选择
+
+## 系统架构
+
+```
+PLC（OPC UA Server）
+   │  只读订阅（Anonymous / None，间隔可配，默认 100ms）
+   ▼
+ct_monitor.py（Python 采集服务）
+   ├─ Recorder   状态机 · 消抖 · 重启种子对齐 · 5s 周期对账
+   ├─ LogStore   logs/events-YYYY-MM-DD.log（按天纯文本日志）
+   ├─ aiohttp    GET / 页面 · /ws WebSocket · /api/export 报表 · /api/browse 变量树
+   └─ exporter.py / openpyxl 9-Sheet Excel 报表
+   │  HTTP + WebSocket
+   ▼
+ct-wave.html（浏览器单页 · 原生 Canvas，无外部依赖）
+   └─ 实时波形 / 统计 / 配置 / 报警 / 导出图片
+```
+
+## 技术栈
+
+- **后端**：Python 3 + [asyncua](https://github.com/FreeOpcUa/opcua-asyncio) + [aiohttp](https://docs.aiohttp.org/) + [openpyxl](https://openpyxl.readthedocs.io/)
+- **前端**：单文件 HTML + 原生 JavaScript + Canvas 2D + WebSocket（无框架、无外部资源）
+- **数据**：按天纯文本日志（append-only），不使用数据库
+
+## 快速开始
+
+```bash
+# 1. 进入项目根目录后运行（建议使用 uv，自动管理依赖）
+uv run --with asyncua --with aiohttp --with openpyxl python app/ct_monitor.py
+
+# Windows 也可以直接双击 app/run_dev.bat
+```
+
+启动后插件会自动以 Edge / Chrome 应用窗口打开 `http://127.0.0.1:8765/`（找不到浏览器则退回默认浏览器）。
+
+常用启动参数：
+
+```text
+python app/ct_monitor.py [--config config.json] [--host 127.0.0.1] [--port 8765] [--no-browser]
+```
+
+### 首次配置
+
+1. 首次运行若 `app/config.json` 不存在，会从内置模板 `app/config.default.json` 自动生成（默认站点为空）。
+2. 点击页面右上角 **配置** → 登录管理员 → 添加站点（名称 / IP）与通道（显示名、GVL 变量名、成员、开始 / 结束角色）。
+3. 通道行点 **⋯** 可按该站 IP 自动浏览 OPC UA 变量树，点选成员自动填入变量名与成员。
+4. 配置保存后立即可视化生效；修改订阅相关字段会自动重连 PLC。
+
+配置结构示例见 [`examples/config.example.json`](examples/config.example.json)（含一个演示站点，IP 与变量名均为占位符）。
+
+> 详细操作说明见 [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md)，设计说明见 [`docs/DESIGN.md`](docs/DESIGN.md)。
+
+## 配置说明（`app/config.json`）
+
+| 键 | 说明 |
+|---|---|
+| `stations[]` | 站点列表：`name`、`ip`、`channels[]` |
+| `stations[].channels[]` | 通道：`id`（日志主键，如 `<站>.start1` / `<站>.end1` / `<站>.alarmN`）、`var`（GVL 变量名）、`member`（子成员，报警可为空）、`type`（`lift` / `alarm` / `worktime`）、`label`、`workRole`（`start` / `end` / `alarm` / 空） |
+| `runtime` | 运行时长统计信号（顶层独立配置）：`{id, station, ip, var, member}` |
+| `line` | 整线参数：`idealCycleSec`（理论节拍秒）、`yieldPct`（良率）、`startTime` / `endTime`（上班/下班时间） |
+| `breaks` | 每日固定休息时段，如 `["10:30-10:35", "15:30-15:35"]` |
+| `logging` | `retentionDays` 日志保留天数、`debounceMs` 消抖毫秒 |
+| `stats` | `minCycleSec` 统计忽略短周期阈值（秒） |
+| `web` | 监听地址与端口（默认 `127.0.0.1:8765`） |
+| `opcua` | PLC 端口（默认 4840）、订阅周期（默认 100ms） |
+| `auth` | 管理员用户名、密码哈希（PBKDF2-SHA256）与用户列表（角色 admin / engineer / operator） |
+
+## 统计口径
+
+- **周期 / 产量**：开始工作通道上升沿 → 结束工作通道上升沿为一次周期，每完成一次计 1 件；小于 `minCycleSec` 的短周期不计
+- **等待时间**：上一次结束 → 下一次开始的间隔；首次开始无等待
+- **休息扣除**：周期、等待、计时、瓶颈节拍、当日工时与报表统计统一扣除固定休息时段与关灯休息时段（运行时长统计信号为 FALSE 的区间）重叠的时间
+- **OEE**：`下线数量 ÷（运行时长 ÷ 理论节拍）× 良率%`；分站 OEE = 站当日产量 ÷（运行时长 ÷ 理论节拍）× 良率%
+- **瓶颈站点**：今日平均节拍最长的站点
+
+## 项目结构
+
+```
+ct-cycle-monitor/
+├── app/
+│   ├── ct_monitor.py          采集服务（OPC UA 订阅 + 日志 + Web/WS + 报表接口）
+│   ├── exporter.py            Excel 报表导出（openpyxl）
+│   ├── ct-wave.html           单页前端（Canvas，无外部依赖）
+│   ├── config.default.json    配置模板（空站点骨架）
+│   ├── requirements.txt       asyncua / aiohttp / openpyxl
+│   └── run_dev.bat            Windows 一键启动（开发）
+├── docs/
+│   ├── USER_GUIDE.md          操作手册
+│   └── DESIGN.md              架构、协议、数据模型与可靠性设计
+├── examples/
+│   └── config.example.json    配置结构示例（占位 IP / 变量名）
+├── scripts/
+│   ├── test_export.py         报表导出自测
+│   ├── test_restart_baseline.py 重启/对账回归自测
+│   └── test_ws.mjs            WebSocket 协议自测（Node 22+）
+├── LICENSE                    MIT
+└── README.md
+```
+
+## 自测
+
+```bash
+# Excel 报表导出自测（需要 openpyxl）
+uv run --with asyncua --with aiohttp --with openpyxl python scripts/test_export.py
+
+# 重启基线/状态一致性回归自测
+uv run --with asyncua --with aiohttp python scripts/test_restart_baseline.py
+
+# WebSocket 协议自测（需服务已启动）
+node scripts/test_ws.mjs ws://127.0.0.1:8765/ws 5000
+```
+
+## 打包为 exe（可选）
+
+使用 PyInstaller 打包时需把以下内容一并带上：
+
+- 数据文件：`ct-wave.html`、`config.default.json`
+- Python 依赖：`asyncua`、`aiohttp`、`openpyxl`（含其子模块与数据，可用 `--collect-all`）
+
+`config.json` 与 `logs/` 放在 exe 同级目录；程序首次运行缺失 `config.json` 时会从内置模板生成。
+
+## 安全与使用说明
+
+- 采集服务**只读订阅** PLC 信号，不实现写节点；默认只监听本机 `127.0.0.1:8765`
+- 密码仅存储 PBKDF2-SHA256 哈希，不存明文；配置修改需登录并按角色授权，服务端逐项校验
+- 当前源码中的内置管理员用户名与初始密码生成逻辑为固定写死（`ct_monitor.py` 中 `BUILTIN_ADMIN` / `hash_password(...)`），仅适合演示与内部部署；**正式对外部署前请自行修改管理员账号与初始密码逻辑**（文档不列出默认密码，账号密码问题请联系王瑞祥）
+- 生产环境请结合现场网络隔离部署，不要把 `8765` 端口直接暴露到公网
+
+## License
+
+[MIT](LICENSE)

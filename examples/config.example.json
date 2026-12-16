@@ -1,0 +1,69 @@
+{
+  "logging": {
+    "retentionDays": 2,
+    "debounceMs": 20
+  },
+  "stats": {
+    "minCycleSec": 2
+  },
+  "breaks": [
+    "10:30-10:35",
+    "15:30-15:35"
+  ],
+  "auth": {
+    "username": "王瑞祥"
+  },
+  "runtime": {
+    "id": "runtime",
+    "station": "DEMO",
+    "ip": "192.0.2.10",
+    "var": "DemoHMI",
+    "member": "Worklamp"
+  },
+  "web": {
+    "host": "127.0.0.1",
+    "port": 8765
+  },
+  "opcua": {
+    "port": 4840,
+    "publishingIntervalMs": 100
+  },
+  "line": {
+    "idealCycleSec": 360.0,
+    "yieldPct": 100.0,
+    "startTime": "08:30",
+    "endTime": "20:00"
+  },
+  "stations": [
+    {
+      "name": "DEMO",
+      "ip": "192.0.2.10",
+      "channels": [
+        {
+          "id": "DEMO.start1",
+          "var": "DemoCylinder1",
+          "member": "WP_Done",
+          "type": "lift",
+          "label": "工位1",
+          "workRole": "start"
+        },
+        {
+          "id": "DEMO.end1",
+          "var": "DemoCylinder1",
+          "member": "HP_Done",
+          "type": "lift",
+          "label": "工位1",
+          "workRole": "end"
+        },
+        {
+          "id": "DEMO.alarm1",
+          "var": "DemoAlarm1",
+          "member": "",
+          "type": "alarm",
+          "label": "示例报警",
+          "workRole": "alarm"
+        }
+      ]
+    }
+  ]
+}
