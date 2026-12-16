@@ -109,6 +109,19 @@
   #waveTip { position: fixed; z-index: 40; display: none; background: var(--panel); border: 1px solid var(--border);
     color: var(--text); font-size: 12px; padding: 3px 8px; border-radius: 5px; pointer-events: none;
     white-space: nowrap; box-shadow: 0 2px 8px rgba(0,0,0,.35); }
+  #mAlarmBox { color: #f85149; font-weight: 700; cursor: pointer; user-select: none; }
+  #mAlarmBox b { color: #f85149; font-weight: 800; }
+  #alarmPopup { position: fixed; z-index: 45; display: none; min-width: 240px; max-width: 460px; max-height: 60vh;
+    overflow-y: auto; background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
+    padding: 8px 10px; font-size: 12px; line-height: 1.5; color: var(--text);
+    box-shadow: 0 6px 20px rgba(0,0,0,.35); }
+  #alarmPopup.show { display: block; }
+  #alarmPopup .ap-title { color: #f85149; font-weight: 700; margin-bottom: 4px; }
+  #alarmPopup .ap-row { padding: 4px 0; border-bottom: 1px dashed var(--border); }
+  #alarmPopup .ap-row:last-child { border-bottom: 0; padding-bottom: 0; }
+  #alarmPopup .ap-st { color: var(--strong); font-weight: 700; }
+  #alarmPopup .ap-dur { color: var(--muted); font-family: Consolas, monospace; margin-left: 6px; }
+  #alarmPopup .ap-empty { color: var(--muted); }
 
   /* ---------- login overlay ---------- */
   #loginOverlay { position: fixed; inset: 0; background: rgba(0,0,0,.6); display: flex; align-items: center;
@@ -199,6 +212,7 @@
       <span class="metric" title="今日上班时间起、下班时间止（可在配置中设置）内，运行时长统计信号（配置亦可改）= TRUE 的累计时长；吃饭休息关灯自动跳过，固定休息 10:30-10:35 / 15:30-15:35（不关灯）额外扣除；下班后不再累计">运行时长 <b id="mRunTime">--</b></span>
       <span class="metric" id="mOeeBox">整线OEE <b id="mOee">--</b>（工时 <span id="mWorkHours">--</span>h）</span>
       <span class="metric">瓶颈站点 <b id="mBottleneck">--</b></span>
+      <span class="metric" id="mAlarmBox" title="当前正在报警的变量数（悬停或点击查看报警内容）">报警中：<b id="mAlarmCount">0</b></span>
     </div>
     <div id="tb-space"></div>
     <span id="conn"><span class="dot"></span><span id="connText">未连接</span></span>
@@ -355,6 +369,7 @@
 </div>
 
 <div id="waveTip"></div>
+<div id="alarmPopup"></div>
 <div id="toast"></div>
 
 <script>
@@ -2118,7 +2133,134 @@ function updateLineMetrics() {
     oeeBox.title = `OEE = 下线数量 ${offline} ÷ (运行时长 ${workSec === null ? "--" : fmtDuration(workSec)} ÷ 理论节拍 ${ideal}s) × 良率 ${yieldPct}%`
       + `（理论节拍/良率可在配置中设置）`;
   }
+  refreshAlarmIndicator();
 }
+
+/* ---------------- 顶部「报警中」计数与弹出列表 ---------------- */
+let alarmPopupPinned = false;
+let alarmPopupHideTimer = null;
+
+/* 报警通道当前是否处于报警中：返回报警开始时间（毫秒），基线已为 1 且无事件时返回 null（起始时间未知）；未报警返回 undefined */
+function channelAlarmActiveSince(ch) {
+  const d = S.data.get(ch.id);
+  if (!d) return undefined;
+  const ts = d.ts, vs = d.vs;
+  let st = d.base ? 1 : 0;
+  let onStart = st === 1 ? (ts.length ? ts[0] : null) : null;
+  for (let k = 0; k < vs.length; k++) {
+    const v = vs[k] ? 1 : 0;
+    if (v === st) continue;
+    if (v === 1) onStart = ts[k];
+    else onStart = null;
+    st = v;
+  }
+  return st === 1 ? onStart : undefined;
+}
+
+function activeAlarmsList() {
+  const out = [];
+  for (const st of S.stations) {
+    for (const c of S.channels) {
+      if (c.station !== st.name || c.type !== "alarm") continue;
+      const since = channelAlarmActiveSince(c);
+      if (since === undefined) continue;
+      out.push({ station: st.name, label: c.label || c.var, var: c.var, since });
+    }
+  }
+  return out;
+}
+
+function fmtAlarmElapsed(sec) {
+  sec = Math.max(0, sec);
+  if (sec >= 3600) return (sec / 3600).toFixed(1) + "h";
+  return sec.toFixed(1) + "s";
+}
+
+function renderAlarmPopup(list) {
+  const pop = document.getElementById("alarmPopup");
+  if (!pop) return;
+  if (!list) list = activeAlarmsList();
+  if (!list.length) {
+    pop.innerHTML = '<div class="ap-title">当前报警中（0）</div><div class="ap-empty">当前没有正在报警的变量</div>';
+    return;
+  }
+  const now = Date.now();
+  const rows = list.map(a => {
+    const durTxt = a.since === null ? "持续中" : ("已持续 " + fmtAlarmElapsed((now - a.since) / 1000));
+    return `<div class="ap-row" title="${escapeHtml(a.var || "")}">`
+      + `<span class="ap-st">${escapeHtml(a.station)}</span> · ${escapeHtml(a.label)}`
+      + `<span class="ap-dur">${durTxt}</span></div>`;
+  }).join("");
+  pop.innerHTML = `<div class="ap-title">当前报警中（${list.length}）</div>${rows}`;
+}
+
+function positionAlarmPopup() {
+  const box = document.getElementById("mAlarmBox");
+  const pop = document.getElementById("alarmPopup");
+  if (!box || !pop) return;
+  const r = box.getBoundingClientRect();
+  let left = Math.max(8, Math.min(window.innerWidth - 250, r.left));
+  pop.style.left = left + "px";
+  pop.style.top = (r.bottom + 6) + "px";
+  const pr = pop.getBoundingClientRect();
+  if (pr.right > window.innerWidth - 8) {
+    left = Math.max(8, window.innerWidth - pr.width - 8);
+    pop.style.left = left + "px";
+  }
+}
+
+function refreshAlarmIndicator() {
+  const list = activeAlarmsList();
+  const cnt = document.getElementById("mAlarmCount");
+  if (cnt) cnt.textContent = String(list.length);
+  const pop = document.getElementById("alarmPopup");
+  if (pop && pop.classList.contains("show")) {
+    renderAlarmPopup(list);
+    positionAlarmPopup();
+  }
+  return list;
+}
+
+function showAlarmPopup(pin) {
+  const pop = document.getElementById("alarmPopup");
+  const box = document.getElementById("mAlarmBox");
+  if (!pop || !box) return;
+  clearTimeout(alarmPopupHideTimer);
+  alarmPopupHideTimer = null;
+  if (pin) alarmPopupPinned = true;
+  renderAlarmPopup();
+  pop.classList.add("show");
+  positionAlarmPopup();
+}
+
+function hideAlarmPopup(force) {
+  if (alarmPopupPinned && !force) return;
+  if (force) alarmPopupPinned = false;
+  const pop = document.getElementById("alarmPopup");
+  if (pop) pop.classList.remove("show");
+}
+
+function scheduleHideAlarmPopup() {
+  clearTimeout(alarmPopupHideTimer);
+  alarmPopupHideTimer = setTimeout(() => { if (!alarmPopupPinned) hideAlarmPopup(); }, 180);
+}
+
+(function bindAlarmPopup() {
+  const box = document.getElementById("mAlarmBox");
+  const pop = document.getElementById("alarmPopup");
+  if (!box || !pop) return;
+  box.addEventListener("mouseenter", () => showAlarmPopup(false));
+  box.addEventListener("mouseleave", scheduleHideAlarmPopup);
+  box.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (alarmPopupPinned && pop.classList.contains("show")) hideAlarmPopup(true);
+    else showAlarmPopup(true);
+  });
+  pop.addEventListener("mouseenter", () => { clearTimeout(alarmPopupHideTimer); alarmPopupHideTimer = null; });
+  pop.addEventListener("mouseleave", scheduleHideAlarmPopup);
+  pop.addEventListener("click", (e) => e.stopPropagation());
+  document.addEventListener("click", () => { if (alarmPopupPinned) hideAlarmPopup(true); });
+})();
 
 /* 秒数 → H:MM:SS */
 function fmtDuration(sec) {
