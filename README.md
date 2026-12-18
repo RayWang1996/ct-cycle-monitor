@@ -177,6 +177,14 @@ node scripts/test_ws.mjs ws://127.0.0.1:8765/ws 5000
 - 当前源码中的内置管理员用户名与初始密码生成逻辑为固定写死（`ct_monitor.py` 中 `BUILTIN_ADMIN` / `hash_password(...)`），仅适合演示与内部部署；**正式对外部署前请自行修改管理员账号与初始密码逻辑**（文档不列出默认密码，账号密码问题请联系王瑞祥）
 - 生产环境请结合现场网络隔离部署，不要把 `8765` 端口直接暴露到公网
 
+---
+
+## 相关文章
+
+- CSDN 博客：<https://blog.csdn.net/ruierx>
+
+---
+
 ## License
 
 [MIT](LICENSE)
