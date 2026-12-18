@@ -343,6 +343,65 @@ def _hour_key(ms):
     return datetime.fromtimestamp(ms / 1000.0).strftime("%Y-%m-%d %H:00")
 
 
+def alarm_channels(cfg):
+    """配置中的报警通道（type=alarm）：返回 [{station, id, label, var}]。"""
+    out = []
+    for st in cfg.get("stations", []):
+        sname = st.get("name")
+        for ch in st.get("channels", []):
+            if ch.get("type") == "alarm":
+                out.append({
+                    "station": sname,
+                    "id": ch.get("id"),
+                    "label": ch.get("label") or ch.get("var") or ch.get("id"),
+                    "var": ch.get("var") or "",
+                })
+    return out
+
+
+def collect_alarm_stats(cfg, events, baseline=None, now_ms=None):
+    """按报警通道重建报警段并汇总（与页面报警统计同口径）。
+    触发次数 = 0→1 上升沿次数；时长 = 报警持续秒数；日志结束时仍为 1 的报警持续到当前时刻。"""
+    if now_ms is None:
+        now_ms = int(datetime.now().timestamp() * 1000)
+    baseline = baseline or {}
+    by_ch = defaultdict(list)
+    for ts, ch, val in events:
+        by_ch[ch].append((ts, 1 if val else 0))
+    result = []
+    for info in alarm_channels(cfg):
+        cid = info["id"]
+        evs = by_ch.get(cid, [])
+        st = 1 if baseline.get(cid) else 0
+        on_start = evs[0][0] if (st == 1 and evs) else (now_ms if st == 1 else None)
+        triggered = False
+        spans = []
+        for ts, v in evs:
+            if v == st:
+                continue
+            if v == 1:
+                on_start = ts
+                triggered = True
+            elif v == 0 and on_start is not None:
+                spans.append({"s": on_start, "e": ts, "triggered": triggered, "active": False})
+                on_start = None
+                triggered = False
+            st = v
+        active = st == 1
+        if active and on_start is not None:
+            spans.append({"s": on_start, "e": now_ms, "triggered": triggered, "active": True})
+        count = sum(1 for sp in spans if sp["triggered"])
+        durs = [max(0.0, (sp["e"] - sp["s"]) / 1000.0) for sp in spans]
+        last_trig = max((sp["s"] for sp in spans if sp["triggered"]), default=None)
+        result.append({
+            **info, "spans": spans, "count": count, "active": active,
+            "dur_sec": sum(durs), "max_sec": (max(durs) if durs else None),
+            "mean_sec": (sum(durs) / len(durs)) if durs else None,
+            "last_trig": last_trig,
+        })
+    return result
+
+
 def build_workbook(cfg, cycles, logstore):
     from openpyxl import Workbook
     from openpyxl.chart import BarChart, LineChart, Reference
@@ -407,8 +466,12 @@ def build_workbook(cfg, cycles, logstore):
     else:
         per_hour_all = None
 
-    # 分站 OEE（今日，与页面顶部整线 OEE 同口径）
+    # 报警统计（保留期全量）
     events_all, baseline_all = logstore.load_since(0)
+    alarm_stats = collect_alarm_stats(cfg, events_all, baseline_all)
+    alarm_total_cnt = sum(a["count"] for a in alarm_stats)
+    alarm_active_cnt = sum(1 for a in alarm_stats if a["active"])
+    # 分站 OEE（今日，与页面顶部整线 OEE 同口径）
     work_sec = compute_runtime_seconds_today(cfg, events_all, baseline_all)
     line_cfg = cfg.get("line") if isinstance(cfg.get("line"), dict) else {}
     try:
@@ -477,6 +540,8 @@ def build_workbook(cfg, cycles, logstore):
         ("等待P95(s)", all_waits["p95"]),
         ("等待最大(s)", all_waits["max"]),
         ("等待最小(s)", all_waits["min"]),
+        ("报警触发次数(次)", alarm_total_cnt),
+        ("当前报警中(个)", alarm_active_cnt),
     ]
     for k, v in full_rows:
         r = put_row(ws, r, [k, v])
@@ -819,6 +884,103 @@ def build_workbook(cfg, cycles, logstore):
         row_vals = [h] + [cnt_vals.get((n, h), 0) for n in st_names]
         r = put_row(ws5, r, row_vals, numfmt=None)
     set_widths(ws5, [16] + [8] * len(st_names))
+
+    # ================= Sheet 报警统计 =================
+    ws_a = wb.create_sheet("报警统计")
+    r = 1
+    ws_a.cell(row=r, column=1, value="报警统计（保留期全量日志）").font = TITLE_FONT
+    r += 2
+    r = put_kv(ws_a, r, "报警口径",
+               "报警通道（type=alarm）为 1 表示报警中；触发次数 = 0→1 上升沿次数；"
+               "累计时长 = 报警持续秒数；日志结束时仍为 1 的报警持续到报表生成时刻")
+    r = put_kv(ws_a, r, "报警变量数", len(alarm_stats))
+    r = put_kv(ws_a, r, "有触发报警变量数", sum(1 for a in alarm_stats if a["count"] > 0 or a["dur_sec"] > 0))
+    r = put_kv(ws_a, r, "总触发次数", alarm_total_cnt)
+    r = put_kv(ws_a, r, "当前报警中(个)", alarm_active_cnt)
+    r += 1
+
+    # 分站报警汇总
+    ws_a.cell(row=r, column=1, value="分站报警汇总").font = SECTION_FONT
+    r += 1
+    r = put_header(ws_a, r, ["站点", "报警变量数", "触发次数", "累计时长(s)", "最长持续(s)", "当前报警中"])
+    st_alarm = []
+    for st in cfg.get("stations", []):
+        sname = st.get("name")
+        items = [a for a in alarm_stats if a["station"] == sname]
+        if not items:
+            continue
+        st_alarm.append({
+            "name": sname, "nch": len(items),
+            "count": sum(a["count"] for a in items),
+            "dur_sec": sum(a["dur_sec"] for a in items),
+            "max_sec": max((a["max_sec"] for a in items if a["max_sec"] is not None), default=None),
+            "active": sum(1 for a in items if a["active"]),
+        })
+    st_alarm.sort(key=lambda x: (-x["count"], -x["dur_sec"], x["name"]))
+    hdr_a_st = r
+    for x in st_alarm:
+        r = put_row(ws_a, r, [
+            x["name"], x["nch"], x["count"], round(x["dur_sec"], 1),
+            (round(x["max_sec"], 1) if x["max_sec"] is not None else None), x["active"],
+        ], numfmt="0.0")
+    last_a_st = r - 1
+    r += 1
+
+    # 报警变量明细（全部报警通道，按触发次数降序）
+    ws_a.cell(row=r, column=1, value="报警变量明细").font = SECTION_FONT
+    r += 1
+    r = put_header(ws_a, r, ["排名", "站点", "报警名", "GVL 变量名", "通道id", "触发次数",
+                             "累计时长(s)", "平均持续(s)", "最长持续(s)", "最近触发时间", "当前状态"])
+    sorted_alarms = sorted(
+        alarm_stats,
+        key=lambda a: (-a["count"], -a["dur_sec"], a["station"] or "", a["id"] or ""))
+    for i, a in enumerate(sorted_alarms, 1):
+        r = put_row(ws_a, r, [
+            i, a["station"], a["label"], a["var"], a["id"], a["count"],
+            round(a["dur_sec"], 1),
+            (round(a["mean_sec"], 1) if a["mean_sec"] is not None else None),
+            (round(a["max_sec"], 1) if a["max_sec"] is not None else None),
+            (_fmt_ts(a["last_trig"]) if a["last_trig"] is not None else ""),
+            "报警中" if a["active"] else "正常",
+        ], numfmt="0.0")
+    r += 1
+
+    # 报警事件明细
+    ws_a.cell(row=r, column=1, value="报警事件明细").font = SECTION_FONT
+    r += 1
+    r = put_header(ws_a, r, ["序号", "站点", "报警名", "GVL 变量名", "开始时间", "结束时间",
+                             "持续时长(s)", "是否进行中"])
+    all_spans = []
+    for a in alarm_stats:
+        for sp in a["spans"]:
+            all_spans.append((sp["s"], sp["e"], a, sp))
+    all_spans.sort(key=lambda x: (x[0], x[2]["station"] or "", x[2]["id"] or ""))
+    for i, (s_ms, e_ms, a, sp) in enumerate(all_spans, 1):
+        r = put_row(ws_a, r, [
+            i, a["station"], a["label"], a["var"],
+            _fmt_ts(s_ms), _fmt_ts(e_ms),
+            round(max(0.0, (e_ms - s_ms) / 1000.0), 1),
+            "进行中" if sp["active"] else "已结束",
+        ], numfmt="0.0")
+    set_widths(ws_a, [16, 10, 26, 34, 16, 10, 12, 12, 12, 23, 10])
+    ws_a.auto_filter.ref = None
+    if st_alarm and any(x["count"] > 0 for x in st_alarm) and last_a_st > hdr_a_st:
+        bc = BarChart()
+        bc.type = "col"
+        bc.title = "分站报警触发次数"
+        bc.y_axis.title = "次数"
+        bc.x_axis.title = "站点"
+        bc.legend = None
+        bc.x_axis.delete = False
+        bc.y_axis.delete = False
+        bc.x_axis.tickLblPos = "low"
+        data = Reference(ws_a, min_col=3, min_row=hdr_a_st, max_row=last_a_st)
+        cats = Reference(ws_a, min_col=1, min_row=hdr_a_st + 1, max_row=last_a_st)
+        bc.add_data(data, titles_from_data=True)
+        bc.set_categories(cats)
+        bc.height = 9
+        bc.width = 18
+        ws_a.add_chart(bc, "L3")
 
     # ================= Sheet 6 口径与配置 =================
     ws6 = wb.create_sheet("口径与配置")

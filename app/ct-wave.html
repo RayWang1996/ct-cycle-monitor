@@ -65,7 +65,7 @@
   #waveCanvas { display: block; cursor: default; }
 
   /* ---------- settings modal ---------- */
-  #overlay { position: fixed; inset: 0; background: rgba(0,0,0,.6); display: flex; align-items: center;
+  #overlay { position: fixed; top: 0; right: 0; bottom: 0; left: 0; inset: 0; background: rgba(0,0,0,.6); display: flex; align-items: center;
     justify-content: center; z-index: 10; }
   #overlay.hidden { display: none; }
   #dialog { width: min(980px, 94vw); max-height: 88vh; display: flex; flex-direction: column;
@@ -124,7 +124,7 @@
   #alarmPopup .ap-empty { color: var(--muted); }
 
   /* ---------- login overlay ---------- */
-  #loginOverlay { position: fixed; inset: 0; background: rgba(0,0,0,.6); display: flex; align-items: center;
+  #loginOverlay { position: fixed; top: 0; right: 0; bottom: 0; left: 0; inset: 0; background: rgba(0,0,0,.6); display: flex; align-items: center;
     justify-content: center; z-index: 14; }
   #loginOverlay.hidden { display: none; }
   #loginDialog { width: 300px; background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
@@ -135,7 +135,7 @@
   #loginErr { color: #f85149; font-size: 12px; min-height: 16px; margin-bottom: 4px; }
   #loginDialog .lbtns { display: flex; justify-content: flex-end; gap: 8px; }
   /* ---------- export dialog ---------- */
-  #exportOverlay { position: fixed; inset: 0; background: rgba(0,0,0,.6); display: flex; align-items: center;
+  #exportOverlay { position: fixed; top: 0; right: 0; bottom: 0; left: 0; inset: 0; background: rgba(0,0,0,.6); display: flex; align-items: center;
     justify-content: center; z-index: 14; }
   #exportOverlay.hidden { display: none; }
   #exportDialog { width: 430px; max-width: 92vw; background: var(--panel); border: 1px solid var(--border);
@@ -146,7 +146,7 @@
   #exportDialog .exp-row input { margin: 2px 0 0; flex: none; }
   #exportDialog .exp-hint { font-size: 11px; color: var(--muted); margin: 2px 0 10px; line-height: 1.5; }
   #exportDialog .lbtns { display: flex; justify-content: flex-end; gap: 8px; }
-  #treeOverlay { position: fixed; inset: 0; background: rgba(0,0,0,.6); display: flex; align-items: center;
+  #treeOverlay { position: fixed; top: 0; right: 0; bottom: 0; left: 0; inset: 0; background: rgba(0,0,0,.6); display: flex; align-items: center;
     justify-content: center; z-index: 16; }
   #treeOverlay.hidden { display: none; }
   #treeDialog { width: min(520px, 92vw); max-height: 80vh; display: flex; flex-direction: column;
@@ -168,7 +168,7 @@
     border-radius: 4px; outline: none; }
 
   /* ---------- stats overlay ---------- */
-  #statsOverlay { position: fixed; inset: 0; background: rgba(0,0,0,.6); display: flex; align-items: center;
+  #statsOverlay { position: fixed; top: 0; right: 0; bottom: 0; left: 0; inset: 0; background: rgba(0,0,0,.6); display: flex; align-items: center;
     justify-content: center; z-index: 12; }
   #statsOverlay.hidden { display: none; }
   #statsDialog { width: min(1100px, 94vw); max-height: 88vh; display: flex; flex-direction: column;
@@ -191,6 +191,17 @@
   .stdtab th { color: var(--muted); font-weight: 400; text-align: left; padding: 2px 18px 2px 0; }
   .stdtab td { padding: 2px 18px 2px 0; }
   .stdtab tr.sum td { font-weight: 600; border-top: 1px solid var(--border); }
+  #statsDateWrap { position: relative; display: inline-block; }
+  #statsDateMenu { position: absolute; right: 0; top: 32px; z-index: 20; background: var(--panel);
+    border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; min-width: 180px;
+    max-height: 280px; overflow-y: auto; box-shadow: 0 6px 20px rgba(0,0,0,.35); font-size: 12px; }
+  #statsDateMenu.hidden { display: none; }
+  #statsDateMenu .sdm-bar { display: flex; gap: 6px; padding-bottom: 5px; margin-bottom: 5px;
+    border-bottom: 1px solid var(--border); }
+  #statsDateMenu .sdm-btn { padding: 1px 8px; border: 1px solid var(--border); border-radius: 5px;
+    background: var(--btn-bg); color: var(--text); font-size: 11px; cursor: pointer; }
+  #statsDateMenu .sdm-item { display: flex; align-items: center; gap: 6px; padding: 3px 0; cursor: pointer;
+    user-select: none; white-space: nowrap; }
 </style>
 </head>
 <body>
@@ -306,13 +317,24 @@
     <div id="dlgHead">
       <span class="title">节拍统计（开始 → 结束 用时）</span>
       <span class="sp"></span>
+      <span id="statsDateWrap">
+        <button class="tbtn" id="statsDateBtn">统计日期 ▾</button>
+        <div id="statsDateMenu" class="hidden">
+          <div class="sdm-bar">
+            <button class="sdm-btn" id="statsDateAll">全选</button>
+            <button class="sdm-btn" id="statsDateToday">仅今天</button>
+            <button class="sdm-btn" id="statsDateClear">清空</button>
+          </div>
+          <div id="statsDateList"></div>
+        </div>
+      </span>
       <button class="tbtn" id="statsExport">导出报表</button>
       <button class="tbtn" id="statsClose">关闭</button>
     </div>
     <div id="statsTabs">
       <button class="tbtn stats-tab on" id="tabWork">工作时长</button>
       <button class="tbtn stats-tab" id="tabWait">等待时长</button>
-      <button class="tbtn stats-tab" id="tabOee">分站OEE</button>
+      <button class="tbtn stats-tab" id="tabOee">按小时OEE</button>
       <button class="tbtn stats-tab" id="tabAlarm">报警统计</button>
     </div>
     <div id="statsTop"></div>
@@ -374,6 +396,27 @@
 
 <script>
 "use strict";
+/* 兼容旧版 Chromium（Chrome/Edge < 99）：CanvasRenderingContext2D.roundRect 不存在时补一个实现 */
+if (typeof CanvasRenderingContext2D !== "undefined" && !CanvasRenderingContext2D.prototype.roundRect) {
+  CanvasRenderingContext2D.prototype.roundRect = function (x, y, w, h, r) {
+    let rad = 0;
+    if (typeof r === "number") rad = r;
+    else if (Array.isArray(r)) rad = Number(r[0]) || 0;
+    else if (r && typeof r === "object") rad = Number(r.x) || 0;
+    const rr = Math.max(0, Math.min(rad, Math.abs(w) / 2, Math.abs(h) / 2));
+    this.moveTo(x + rr, y);
+    this.lineTo(x + w - rr, y);
+    this.arcTo(x + w, y, x + w, y + rr, rr);
+    this.lineTo(x + w, y + h - rr);
+    this.arcTo(x + w, y + h, x + w - rr, y + h, rr);
+    this.lineTo(x + rr, y + h);
+    this.arcTo(x, y + h, x, y + h - rr, rr);
+    this.lineTo(x, y + rr);
+    this.arcTo(x, y, x + rr, y, rr);
+    this.closePath();
+    return this;
+  };
+}
 /* =====================================================================
  * CT 节拍波形监视 前端（单文件，无外部依赖）
  *  - 数据来源：服务端 WebSocket（同源 /ws）；不提供离线/模拟模式
@@ -1975,7 +2018,33 @@ function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
 
-function computeCycleStats() {
+/* ---------------- 统计日期（按天筛选：默认仅今天，可多选） ---------------- */
+function dateKeyOf(ms) {
+  const d = new Date(ms);
+  return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate());
+}
+function todayKey() { return dateKeyOf(Date.now()); }
+function dayBoundsOf(key) {
+  const p = String(key).split("-").map(Number);
+  const s = new Date(p[0], p[1] - 1, p[2], 0, 0, 0, 0).getTime();
+  const e = new Date(p[0], p[1] - 1, p[2] + 1, 0, 0, 0, 0).getTime();
+  return [s, e];
+}
+function availableDateKeys() {
+  const set = new Set([todayKey()]);
+  for (const d of S.data.values()) {
+    if (!d || !d.ts) continue;
+    for (const t of d.ts) set.add(dateKeyOf(t));
+  }
+  return Array.from(set).sort().reverse();
+}
+function selectedDateSet() {
+  if (!(S._statsDates instanceof Set)) S._statsDates = new Set([todayKey()]);
+  return S._statsDates;
+}
+
+function computeCycleStats(dates) {
+  const dateSet = dates || selectedDateSet();
   const out = [];
   const palette = P.series;
   const minSec = (S.cfg && S.cfg.stats && typeof S.cfg.stats.minCycleSec === "number") ? S.cfg.stats.minCycleSec : 2;
@@ -2018,11 +2087,14 @@ function computeCycleStats() {
           const dur = Math.max(0, (raw.ts[k] - rise - restOverlapMs(rise, raw.ts[k])) / 1000);
           const shortCycle = dur < minSec;                             // 开始→结束 < 阈值
           const shortGap = (riseGap !== null && riseGap < minSec);     // 上一次结束→本次开始 < 阈值
-          if (shortCycle || shortGap) ignored++;
-          else {
-            points.push({ t: rise, dur });
+          if (shortCycle || shortGap) {
+            if (dateSet.has(dateKeyOf(raw.ts[k]))) ignored++;
+          } else {
+            if (dateSet.has(dateKeyOf(rise))) points.push({ t: rise, dur });
             // 等待时长：该周期前 上一次结束 → 本次开始 的间隔（无前序结束的首次不计）
-            if (riseGap !== null && prevFall !== null) waitPoints.push({ t: prevFall, dur: riseGap });
+            if (riseGap !== null && prevFall !== null && dateSet.has(dateKeyOf(prevFall))) {
+              waitPoints.push({ t: prevFall, dur: riseGap });
+            }
           }
           prevFall = raw.ts[k];
           rise = null;
@@ -2052,7 +2124,7 @@ function computeCycleStats() {
       ignored: stIgnored,
     });
   }
-  return { list: out, ignoredTotal, minSec };
+  return { list: out, ignoredTotal, minSec, dates: Array.from(dateSet).sort() };
 }
 
 /* ---------------- 整线指标（上线/下线/OEE/瓶颈站点） ---------------- */
@@ -2271,12 +2343,10 @@ function fmtDuration(sec) {
   return h + ":" + pad2(m) + ":" + pad2(s);
 }
 
-/* 今日运行时长（= OEE 用的总工时）：从今日 08:30（上班）起，L 站 WorklampPB = TRUE 的累计秒数。
-   休息分两种：
-   - 中午/晚上吃饭：时间不固定，但休息会关灯（WorklampPB=FALSE）→ 靠灯信号自动跳过；
-   - 两个固定 5 分钟休息（10:30-10:35、15:30-15:35）：不关灯（WorklampPB 仍 TRUE）→ 额外扣除休息时段重叠。
-   08:30 前不计。 */
-function computeWorkSecondsToday() {
+/* 任意日期的运行时长（= OEE 用的总工时）：该日上班时间起，worktime 信号 = TRUE 的累计秒数，
+   再扣除固定休息时段重叠；只统计 [上班时间, 下班时间] 窗口内（下班后冻结；上班前为 0）。
+   wantHourly=true 时同时返回按小时（0..23）拆分的小时运行秒数。 */
+function computeWorkSecondsForDay(dateKey, wantHourly) {
   const workCh = S.channels.find(c => c.type === "worktime") ||
                  S.channels.find(c => c.member === "WorklampPB");
   if (!workCh) return null;
@@ -2292,29 +2362,48 @@ function computeWorkSecondsToday() {
   const em = parseHMStr(lineCfg.endTime);
   const startMin = (sm === null) ? 8 * 60 + 30 : sm;     // 默认 08:30
   const endMin = (em === null) ? 20 * 60 : em;           // 默认 20:00
-  const d0 = new Date();
-  d0.setHours(Math.floor(startMin / 60), startMin % 60, 0, 0);
-  const ds = d0.getTime();
-  const d1 = new Date();
-  d1.setHours(Math.floor(endMin / 60), endMin % 60, 0, 0);
-  const de = d1.getTime();
-  // 运行时长只统计 [上班时间, 下班时间] 窗口内（下班后冻结；上班前为 0）
-  const now = Math.min(Date.now(), de);
-  if (now <= ds) return 0;
-  const ts = tl.ts, vs = tl.vs;
-  const i = upperBound(ts, ds) - 1;
-  let st = i >= 0 ? vs[i] : (tl.base ? 1 : 0);
-  let curT = ds;
-  let acc = 0;
-  const kEnd = upperBound(ts, now);
-  for (let k = i + 1; k < kEnd; k++) {
-    // 灯 TRUE 的区间，再扣除固定休息时段重叠（固定 5 分钟休息不关灯）
-    if (st === 1) acc += Math.max(0, (ts[k] - curT) - breakOverlapMs(curT, ts[k]));
-    curT = ts[k];
-    st = vs[k];
+  const [dStart, dEnd] = dayBoundsOf(dateKey || todayKey());
+  const ds = dStart + startMin * 60000;
+  const de = dStart + endMin * 60000;
+  // 窗口终点：当天已过下班→下班时间；当天尚未结束→min(当前时刻, 下班时间)；历史日→下班时间
+  const winEnd = Math.min(de, Math.max(ds, Math.min(Date.now(), dEnd - 1)));
+  const perHour = wantHourly ? new Array(24).fill(0) : null;
+  let accMs = 0;
+  if (winEnd > ds) {
+    const ts = tl.ts, vs = tl.vs;
+    const i = upperBound(ts, ds) - 1;
+    let st = i >= 0 ? vs[i] : (tl.base ? 1 : 0);
+    let curT = ds;
+    const addInterval = (a, b) => {
+      if (!(b > a)) return;
+      let t = a;
+      while (t < b) {
+        const h = Math.floor((t - dStart) / 3600000);
+        const segEnd = Math.min(b, dStart + (h + 1) * 3600000);
+        const net = Math.max(0, (segEnd - t) - breakOverlapMs(t, segEnd));
+        accMs += net;
+        if (perHour && h >= 0 && h < 24) perHour[h] += net;
+        t = segEnd;
+      }
+    };
+    const kEnd = upperBound(ts, winEnd);
+    for (let k = i + 1; k < kEnd; k++) {
+      if (st === 1) addInterval(curT, ts[k]);
+      curT = ts[k];
+      st = vs[k];
+    }
+    if (st === 1) addInterval(curT, winEnd);
   }
-  if (st === 1) acc += Math.max(0, (now - curT) - breakOverlapMs(curT, now));
-  return Math.max(0, acc / 1000);
+  return {
+    totalSec: Math.max(0, accMs / 1000),
+    hourlySec: perHour ? perHour.map(x => Math.max(0, x / 1000)) : null,
+    winStart: ds, winEnd, startMin, endMin,
+  };
+}
+
+function computeWorkSecondsToday() {
+  const r = computeWorkSecondsForDay(todayKey(), false);
+  return r === null ? null : r.totalSec;
 }
 
 function niceStep(raw) {
@@ -2521,27 +2610,51 @@ function statsMode() {
   return "work";
 }
 
-/* 报警统计：每个报警通道的触发次数（0→1 上升沿）、累计时长（1 状态总时长）、最近触发时间 */
-function channelAlarmStats(ch) {
+/* 报警通道报警段：返回 [{s, e, triggered, active}]（e = 当前时刻，若仍在报警中）
+   triggered=true 表示该段由 0→1 上升沿触发（基线已为 1 的初始段 triggered=false） */
+function channelAlarmSpans(ch) {
   const d = S.data.get(ch.id);
-  let count = 0, durMs = 0, lastTrig = null;
-  let st = 0, onStart = null;
-  if (d) {
-    const ts = d.ts, vs = d.vs;
-    st = d.base ? 1 : 0;
-    if (st === 1) onStart = ts.length ? ts[0] : Date.now();
-    for (let k = 0; k < ts.length; k++) {
-      const v = vs[k] ? 1 : 0;
-      if (v === st) continue;
-      if (v === 1) { count++; lastTrig = ts[k]; onStart = ts[k]; }
-      else if (v === 0 && onStart !== null) { durMs += Math.max(0, ts[k] - onStart); onStart = null; }
-      st = v;
+  const spans = [];
+  if (!d) return { spans, active: false };
+  const ts = d.ts, vs = d.vs;
+  let st = d.base ? 1 : 0;
+  let onStart = st === 1 ? (ts.length ? ts[0] : Date.now()) : null;
+  let triggered = false;
+  for (let k = 0; k < ts.length; k++) {
+    const v = vs[k] ? 1 : 0;
+    if (v === st) continue;
+    if (v === 1) { onStart = ts[k]; triggered = true; }
+    else if (v === 0 && onStart !== null) {
+      spans.push({ s: onStart, e: ts[k], triggered, active: false });
+      onStart = null;
+      triggered = false;
     }
-    if (st === 1 && onStart !== null) durMs += Math.max(0, Date.now() - onStart);
+    st = v;
   }
-  return { count, durMs, lastTrig, active: st === 1 };
+  if (st === 1 && onStart !== null) spans.push({ s: onStart, e: Date.now(), triggered, active: true });
+  return { spans, active: st === 1 };
 }
-function computeAlarmStats() {
+
+/* 报警统计（按所选统计日期过滤）：触发次数（0→1 上升沿）、累计时长（与所选日期重叠部分）、最近触发时间 */
+function channelAlarmStats(ch, dateSet) {
+  const { spans, active } = channelAlarmSpans(ch);
+  const dayRanges = Array.from(dateSet).map(k => dayBoundsOf(k));
+  let count = 0, durMs = 0, lastTrig = null;
+  for (const sp of spans) {
+    for (const [a, b] of dayRanges) {
+      const s = Math.max(sp.s, a), e = Math.min(sp.e, b);
+      if (e > s) durMs += e - s;
+    }
+    if (sp.triggered && dateSet.has(dateKeyOf(sp.s))) {
+      count++;
+      if (lastTrig === null || sp.s > lastTrig) lastTrig = sp.s;
+    }
+  }
+  return { count, durMs, lastTrig, active };
+}
+function computeAlarmStats(dates) {
+  const dateSet = dates || selectedDateSet();
+  const todaySel = dateSet.has(todayKey());
   const perCh = [];
   const perStation = [];
   let totalCount = 0, activeCount = 0;
@@ -2550,14 +2663,15 @@ function computeAlarmStats() {
     if (!chs.length) continue;
     let stCount = 0, stDurMs = 0, stActive = 0;
     for (const ch of chs) {
-      const s = channelAlarmStats(ch);
+      const s = channelAlarmStats(ch, dateSet);
       stCount += s.count;
       stDurMs += s.durMs;
-      if (s.active) { stActive++; activeCount++; }
+      if (s.active && todaySel) { stActive++; activeCount++; }
       totalCount += s.count;
       perCh.push({
         station: st.name, label: ch.label || ch.var, var: ch.var,
-        count: s.count, durMs: s.durMs, lastTrig: s.lastTrig, active: s.active,
+        count: s.count, durMs: s.durMs, lastTrig: s.lastTrig,
+        active: s.active && todaySel,
       });
     }
     perStation.push({ name: st.name, count: stCount, durMs: stDurMs, active: stActive });
@@ -2596,66 +2710,160 @@ function renderAlarmStats(body) {
   body.appendChild(wrap2);
 }
 
-/* 分站 OEE（今日）：与顶部整线 OEE 同口径——站产量 ÷ (运行时长 ÷ 理论节拍) × 良率 */
-function computeOeeSummary() {
-  const m = computeLineMetrics();
+/* 各站各气缸完成周期（结束时间列表）：用显示层同一过滤口径（buildTimeline 已过滤短周期）。
+   返回 { station: [ [finishMs, ...], ... ] }（每元素为一个气缸） */
+function computeStationCompletions() {
+  const res = {};
+  for (const st of S.stations) {
+    const groups = new Map();
+    for (const ch of S.channels) {
+      if (ch.station !== st.name || ch.type !== "lift") continue;
+      const key = pairKeyOf(st.name, ch);
+      let g = groups.get(key);
+      if (!g) { g = { up: null, dn: null, key }; groups.set(key, g); }
+      const role = chWorkRole(ch);
+      if (role === "start") g.up = ch;
+      else if (role === "end") g.dn = ch;
+    }
+    const cylLists = [];
+    for (const g of groups.values()) {
+      if (!g.up || !g.dn) continue;
+      const tl = buildTimeline(getCylLane(st.name, g.key, g.up, g.dn));
+      const falls = [];
+      let rise = null;
+      for (let k = 0; k < tl.ts.length; k++) {
+        if (tl.vs[k] === 1) rise = tl.ts[k];
+        else if (rise !== null) { falls.push(tl.ts[k]); rise = null; }
+      }
+      cylLists.push(falls);
+    }
+    res[st.name] = cylLists;
+  }
+  return res;
+}
+
+/* 按小时统计 OEE（按所选日期）：
+   每小时下线站产量 = 该小时内下线站各气缸完成周期数取最大；
+   每小时运行时长 = 该小时 ∩ [上班,下班] 内 worktime 信号 TRUE 累计并扣除固定休息；
+   小时 OEE = 小时产量 ÷ (小时运行时长 ÷ 理论节拍) × 良率（理论产能 < 1 件时显示 —）。 */
+function computeHourlyOee(dates) {
+  const dateSet = dates || selectedDateSet();
+  const dateKeys = Array.from(dateSet).sort();
   const lineCfg = (S.cfg && S.cfg.line) || {};
   const ideal = Number(lineCfg.idealCycleSec) > 0 ? Number(lineCfg.idealCycleSec) : 360;
   const yieldPct = (typeof lineCfg.yieldPct === "number") ? lineCfg.yieldPct : 100;
   const offSt = lineCfg.offlineStation || "L";
-  const workSec = computeWorkSecondsToday();
-  const theo = (workSec !== null && ideal > 0) ? workSec / ideal : 0;
-  const calc = out => (theo >= 1) ? (out / theo) * (yieldPct / 100) * 100 : null;
-  const rows = S.stations.map(st => {
-    const out = (m[st.name] && m[st.name].output) || 0;
-    return { name: st.name, output: out, oee: calc(out) };
-  }).sort((a, b) => {
-    if (a.oee === null && b.oee === null) return 0;
-    if (a.oee === null) return 1;
-    if (b.oee === null) return -1;
-    return b.oee - a.oee;
-  });
-  const offline = (m[offSt] && m[offSt].output) || 0;
-  return { rows, workSec, theo, ideal, yieldPct, overall: calc(offline) };
+  const completions = computeStationCompletions();
+  const offCyls = completions[offSt] || [];
+  const countIn = (cyl, a, b) => {
+    let lo = 0, hi = cyl.length;
+    while (lo < hi) { const m = (lo + hi) >> 1; if (cyl[m] < a) lo = m + 1; else hi = m; }
+    let c = 0;
+    for (let k = lo; k < cyl.length && cyl[k] < b; k++) c++;
+    return c;
+  };
+  const offOutputIn = (a, b) => {
+    let mx = 0;
+    for (const cyl of offCyls) { const c = countIn(cyl, a, b); if (c > mx) mx = c; }
+    return mx;
+  };
+  const calc = (out, workSec) => {
+    const theo = workSec / ideal;
+    return (theo >= 1) ? (out / theo) * (yieldPct / 100) * 100 : null;
+  };
+  const days = [];
+  let totWork = 0, totOut = 0, totTheo = 0;
+  for (const dk of dateKeys) {
+    const w = computeWorkSecondsPerDay(dk);
+    const hourly = [];
+    let dayWork = 0, dayOut = 0, dayStart = 0;
+    if (w) {
+      const [ds0, de0] = dayBoundsOf(dk);
+      dayStart = ds0;
+      dayWork = w.totalSec;
+      dayOut = offOutputIn(ds0, Math.min(de0, Date.now() + 1));
+      const h0 = Math.floor(w.startMin / 60);
+      const h1 = Math.min(23, Math.ceil(w.endMin / 60) - 1);
+      for (let h = h0; h <= h1; h++) {
+        const a = ds0 + h * 3600000, b = a + 3600000;
+        const outH = offOutputIn(a, b);
+        const workH = w.hourlySec ? w.hourlySec[h] : 0;
+        const theoH = workH / ideal;
+        hourly.push({
+          hour: pad2(h) + ":00-" + pad2(h + 1) + ":00",
+          output: outH, workSec: workH, theo: theoH,
+          oee: (theoH >= 1) ? (outH / theoH) * (yieldPct / 100) * 100 : null,
+        });
+      }
+    } else {
+      const [ds0] = dayBoundsOf(dk);
+      dayStart = ds0;
+    }
+    const theo = dayWork / ideal;
+    totWork += dayWork; totOut += dayOut; totTheo += theo;
+    days.push({
+      date: dk, hourly, workSec: dayWork, output: dayOut, theo,
+      oee: calc(dayOut, dayWork), dayStart,
+    });
+  }
+  return { days, workSec: totWork, output: totOut, theo: totTheo, ideal, yieldPct, offline: offSt,
+           overall: (totTheo >= 1) ? (totOut / totTheo) * (yieldPct / 100) * 100 : null };
+}
+function computeWorkSecondsPerDay(dateKey) {
+  const workCh = S.channels.find(c => c.type === "worktime") ||
+                 S.channels.find(c => c.member === "WorklampPB");
+  if (!workCh) return null;
+  return computeWorkSecondsForDay(dateKey, true);
 }
 
-function renderStationOee(body) {
-  const s = computeOeeSummary();
-  if (!(s.theo >= 1)) {
+function renderHourlyOee(body) {
+  const s = computeHourlyOee();
+  if (!s.days.length || !s.workSec) {
     const d = document.createElement("div");
     d.className = "stchart";
     d.style.padding = "12px";
-    d.textContent = "暂无足够数据：今日尚未到上班时间，或运行时长信号无记录";
+    d.textContent = "暂无足够数据：所选日期尚未到上班时间，或运行时长信号无记录";
     body.appendChild(d);
     return;
   }
-  const wrap = document.createElement("div");
-  wrap.className = "stchart";
-  const rows = s.rows.map((r, i) => {
-    const oeeTxt = r.oee === null ? "—" : r.oee.toFixed(1) + "%";
-    return `<tr><td>${i + 1}</td><td>${escapeHtml(r.name)}</td><td>${r.output}</td>` +
-      `<td>${s.theo.toFixed(2)}</td><td>${oeeTxt}</td></tr>`;
-  }).join("");
-  wrap.innerHTML =
-    `<table class="stdtab" style="width:100%"><tr><th>排名</th><th>站点</th><th>产量(件)</th>` +
-    `<th>理论产能(件)</th><th>OEE(%)</th></tr>${rows}</table>`;
-  body.appendChild(wrap);
+  for (const day of s.days) {
+    const wrap = document.createElement("div");
+    wrap.className = "stchart";
+    const rows = day.hourly.map(r => {
+      const oeeTxt = r.oee === null ? "—" : r.oee.toFixed(1) + "%";
+      return `<tr><td>${r.hour}</td><td>${r.output}</td>` +
+        `<td>${fmtDuration(r.workSec)}</td><td>${r.theo.toFixed(2)}</td><td>${oeeTxt}</td></tr>`;
+    }).join("");
+    const dayOeeTxt = day.oee === null ? "—" : day.oee.toFixed(1) + "%";
+    wrap.innerHTML =
+      `<div style="font-weight:600;margin-bottom:4px;">${escapeHtml(day.date)} 按小时 OEE（下线站 ${escapeHtml(s.offline)}）</div>` +
+      `<table class="stdtab" style="width:100%"><tr><th>小时</th><th>产量(件)</th>` +
+      `<th>运行时长</th><th>理论产能(件)</th><th>OEE(%)</th></tr>${rows}` +
+      `<tr class="sum"><td>当日合计</td><td>${day.output}</td><td>${fmtDuration(day.workSec)}</td>` +
+      `<td>${day.theo.toFixed(2)}</td><td>${dayOeeTxt}</td></tr></table>`;
+    body.appendChild(wrap);
+  }
+}
+
+function statsDateLabel() {
+  const arr = Array.from(selectedDateSet()).sort();
+  return arr.length ? arr.join("、") : "未选择日期";
 }
 
 function renderStatsTop(meta) {
   const el = document.getElementById("statsTop");
   if (statsMode() === "alarm") {
     const s = computeAlarmStats();
-    el.innerHTML = '<span class="muted">报警统计（已载入日志）</span>' +
+    el.innerHTML = `<span class="muted">报警统计（${escapeHtml(statsDateLabel())}）</span>` +
       `<span class="topitem">总触发次数 <b>${s.totalCount}</b></span>` +
       `<span class="topitem">当前报警中 <b style="color:#f85149">${s.activeCount}</b> 个</span>`;
     return;
   }
   if (statsMode() === "oee") {
-    const s = computeOeeSummary();
+    const s = computeHourlyOee();
     const workTxt = s.workSec === null ? "--" : fmtDuration(s.workSec);
     const oeeTxt = s.overall === null ? "--" : s.overall.toFixed(1) + "%";
-    el.innerHTML = `<span class="muted">分站 OEE（今日）</span>` +
+    el.innerHTML = `<span class="muted">按小时 OEE（${escapeHtml(statsDateLabel())}）</span>` +
       `<span class="topitem">运行时长 <b>${workTxt}</b></span>` +
       `<span class="topitem">理论产能 <b>${s.theo.toFixed(2)} 件</b></span>` +
       `<span class="topitem">理论节拍 <b>${s.ideal}s</b></span>` +
@@ -2706,7 +2914,7 @@ function renderStatsCharts() {
   document.getElementById("tabAlarm").classList.toggle("on", mode === "alarm");
   renderStatsTop(meta);
   body.innerHTML = "";
-  if (mode === "oee") { renderStationOee(body); return; }
+  if (mode === "oee") { renderHourlyOee(body); return; }
   if (mode === "alarm") { renderAlarmStats(body); return; }
   const waitMode = mode === "wait";
   const stKey = waitMode ? "waitStats" : "stats";
@@ -2757,8 +2965,65 @@ document.getElementById("tabWait").onclick = () => setStatsMode("wait");
 document.getElementById("tabOee").onclick = () => setStatsMode("oee");
 document.getElementById("tabAlarm").onclick = () => setStatsMode("alarm");
 
+/* ---------------- 统计日期筛选菜单（顶部多选复选，默认仅今天） ---------------- */
+function updateStatsDateBtn() {
+  const sel = selectedDateSet();
+  const keys = availableDateKeys().filter(k => sel.has(k));
+  const btn = document.getElementById("statsDateBtn");
+  if (keys.length === 0) btn.textContent = "统计日期（未选）▾";
+  else if (keys.length === 1) btn.textContent = "统计日期：" + keys[0] + " ▾";
+  else btn.textContent = "统计日期（" + keys.length + " 天）▾";
+}
+function renderStatsDateMenu() {
+  const keys = availableDateKeys();
+  const sel = selectedDateSet();
+  const today = todayKey();
+  const list = document.getElementById("statsDateList");
+  list.innerHTML = keys.map(k =>
+    `<label class="sdm-item"><input type="checkbox" data-dk="${k}"${sel.has(k) ? " checked" : ""}>` +
+    `<span>${k}${k === today ? "（今天）" : ""}</span></label>`).join("");
+  list.querySelectorAll("input[type=checkbox]").forEach(inp => {
+    inp.onchange = () => {
+      if (inp.checked) sel.add(inp.dataset.dk); else sel.delete(inp.dataset.dk);
+      refreshStatsForDates();
+    };
+  });
+  updateStatsDateBtn();
+}
+function refreshStatsForDates() {
+  S._stats = computeCycleStats(S._statsDates);
+  updateStatsDateBtn();
+  renderStatsCharts();
+}
+function setStatsDates(mode) {
+  const today = todayKey();
+  if (mode === "all") S._statsDates = new Set(availableDateKeys());
+  else if (mode === "clear") S._statsDates = new Set();
+  else S._statsDates = new Set([today]);
+  renderStatsDateMenu();
+  refreshStatsForDates();
+}
+document.getElementById("statsDateBtn").onclick = (e) => {
+  e.stopPropagation();
+  const menu = document.getElementById("statsDateMenu");
+  const willShow = menu.classList.contains("hidden");
+  if (willShow) { renderStatsDateMenu(); menu.classList.remove("hidden"); }
+  else menu.classList.add("hidden");
+};
+document.getElementById("statsDateMenu").onclick = (e) => e.stopPropagation();
+document.getElementById("statsDateAll").onclick = () => setStatsDates("all");
+document.getElementById("statsDateToday").onclick = () => setStatsDates("today");
+document.getElementById("statsDateClear").onclick = () => setStatsDates("clear");
+document.addEventListener("click", () => {
+  const menu = document.getElementById("statsDateMenu");
+  if (menu && !menu.classList.contains("hidden")) menu.classList.add("hidden");
+});
+
 function openStats() {
-  S._stats = computeCycleStats();
+  S._statsDates = new Set([todayKey()]);   // 打开后默认显示当天数据
+  S._stats = computeCycleStats(S._statsDates);
+  document.getElementById("statsDateMenu").classList.add("hidden");
+  renderStatsDateMenu();
   document.getElementById("statsOverlay").classList.remove("hidden");
   renderStatsCharts();
 }
@@ -2861,7 +3126,7 @@ function serverGone() {
     if (document.getElementById("goneScreen")) return;
     const div = document.createElement("div");
     div.id = "goneScreen";
-    div.style.cssText = "position:fixed;inset:0;background:var(--bg);color:var(--text);" +
+    div.style.cssText = "position:fixed;top:0;right:0;bottom:0;left:0;inset:0;background:var(--bg);color:var(--text);" +
       "display:flex;align-items:center;justify-content:center;font-size:15px;z-index:99;";
     div.textContent = "采集服务已关闭，监控页面已退出，可关闭此页面。";
     document.body.appendChild(div);
@@ -3704,7 +3969,7 @@ function applyTheme(name) {
   }
   S.dirty = true;
   if (!document.getElementById("statsOverlay").classList.contains("hidden")) {
-    S._stats = computeCycleStats();
+    S._stats = computeCycleStats(S._statsDates);
     renderStatsCharts();
   }
 }

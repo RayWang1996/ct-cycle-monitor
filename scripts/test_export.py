@@ -24,6 +24,7 @@ cfg = {
         {"name": "A1", "ip": "192.0.2.10", "channels": [
             {"id": "A1.start1", "var": "DemoCylinderA", "label": "Demo A", "type": "lift", "workRole": "start"},
             {"id": "A1.end1", "var": "DemoCylinderA", "label": "Demo A", "type": "lift", "workRole": "end"},
+            {"id": "A1.alarm1", "var": "DemoAlarmA", "label": "Demo Alarm", "member": "", "type": "alarm", "workRole": "alarm"},
         ]},
         {"name": "F", "ip": "192.0.2.10", "channels": [
             {"id": "F.start1", "var": "DemoCylinderF", "label": "Demo F", "type": "lift", "workRole": "start"},
@@ -48,6 +49,9 @@ ev(34, "A1.start1", 1); ev(40, "A1.end1", 1)      # gap=3s, dur=6s -> 有效
 # F.lift1: 2 个周期 (6s / 5s)
 ev(2, "F.start1", 1); ev(8, "F.end1", 1)
 ev(10, "F.start1", 1); ev(15, "F.end1", 1)        # gap=2s (不小于2) -> 有效
+# 报警通道 A1.alarm1: 2 次报警（2s / 5s，累计 7s）
+ev(1, "A1.alarm1", 1); ev(3, "A1.alarm1", 0)
+ev(20, "A1.alarm1", 1); ev(25, "A1.alarm1", 0)
 
 cycles = exporter.collect_cycles(cfg, log)
 a1 = [c for c in cycles if c["station"] == "A1"]
@@ -117,3 +121,16 @@ assert a1_w and a1_w[3] == 2 and abs(a1_w[4] - 5.0) < 1e-6 and abs(a1_w[8] - 7.0
 print("charts 总览:", len(ws0._charts), " 用时分布:", len(wb["用时分布"]._charts),
       " 时段趋势:", len(wb["时段趋势"]._charts), " 产量统计:", len(ws_p._charts))
 print("ALL OK")
+
+# 报警统计 Sheet：A1.alarm1 触发 2 次、累计 7.0s
+assert "报警统计" in wb.sheetnames, "缺少报警统计 Sheet"
+ws_a = wb["报警统计"]
+a1_alarm = None
+for row in ws_a.iter_rows(values_only=True):
+    if row and row[1] == "A1" and row[4] == "A1.alarm1":
+        a1_alarm = row
+        break
+print("A1.alarm1 行:", a1_alarm[:11] if a1_alarm else None)
+assert a1_alarm and a1_alarm[5] == 2 and abs(a1_alarm[6] - 7.0) < 1e-6, "报警统计不对"
+assert kv.get("报警触发次数(次)") == 2, "总览报警触发次数不对"
+print("ALARM OK")
