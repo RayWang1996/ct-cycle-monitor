@@ -265,7 +265,7 @@ def station_cylinders(cfg):
         sname = st.get("name")
         groups = {}
         for ch in st.get("channels", []):
-            if ch.get("type") != "lift":
+            if ch.get("type") != "lift" or ch.get("disabled"):
                 continue
             key = _pair_key(sname, ch)
             g = groups.setdefault(key, {"up": None, "dn": None, "label": ch.get("label") or ch.get("var")})
@@ -344,12 +344,12 @@ def _hour_key(ms):
 
 
 def alarm_channels(cfg):
-    """配置中的报警通道（type=alarm）：返回 [{station, id, label, var}]。"""
+    """配置中的报警通道（type=alarm，跳过已禁用通道）：返回 [{station, id, label, var}]。"""
     out = []
     for st in cfg.get("stations", []):
         sname = st.get("name")
         for ch in st.get("channels", []):
-            if ch.get("type") == "alarm":
+            if ch.get("type") == "alarm" and not ch.get("disabled"):
                 out.append({
                     "station": sname,
                     "id": ch.get("id"),

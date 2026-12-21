@@ -93,6 +93,12 @@
   table.chtab td { padding: 2px 4px; }
   table.chtab td input[type=text] { width: 100%; }
   .delbtn { background: none; border: none; color: #f85149; cursor: pointer; font-size: 12px; }
+  .enbtn { background: var(--btn-bg); border: 1px solid var(--border); color: var(--text); border-radius: 5px;
+    font-size: 11px; padding: 2px 8px; cursor: pointer; white-space: nowrap; }
+  .enbtn.on { color: #3fb950; border-color: #3fb950; }
+  .enbtn.off { color: #f85149; border-color: #f85149; }
+  tr.row-disabled td:not(.td-en) { opacity: .45; }
+  .td-en { opacity: 1 !important; }
   .draghandle { cursor: grab; color: var(--muted); font-size: 13px; padding: 0 4px; user-select: none; }
   .draghandle:active { cursor: grabbing; }
   .stcard.dragover { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
@@ -328,6 +334,7 @@
           <div id="statsDateList"></div>
         </div>
       </span>
+      <button class="tbtn" id="statsExportImg" title="按当前标签页与所选统计日期导出统计图片（PNG）">导出图片</button>
       <button class="tbtn" id="statsExport">导出报表</button>
       <button class="tbtn" id="statsClose">关闭</button>
     </div>
@@ -370,10 +377,16 @@
 <div id="exportOverlay" class="hidden">
   <div id="exportDialog">
     <div class="ltitle">导出完整图片</div>
-    <label class="exp-row"><input type="radio" name="expRange" value="view"> <span>当前视野（当前缩放 / 平移的时间段）</span></label>
-    <label class="exp-row"><input type="radio" name="expRange" value="work" checked> <span>当天上班时段（<b id="expWorkStart">08:30</b> ~ 现在）</span></label>
-    <label class="exp-row"><input type="radio" name="expRange" value="day"> <span>当天全部（00:00 ~ 现在，包含当日全部数据）</span></label>
-    <label class="exp-row"><input type="radio" name="expRange" value="day24"> <span>当天全天画布（00:00 ~ 24:00，固定整天时间轴）</span></label>
+    <div style="display:flex;align-items:center;gap:8px;margin:0 0 8px;font-size:12px;">
+      <span>导出日期</span>
+      <select id="expDate" style="flex:1;min-width:0;"></select>
+    </div>
+    <label class="exp-row exp-today"><input type="radio" name="expRange" value="view"> <span>当前视野（当前缩放 / 平移的时间段）</span></label>
+    <label class="exp-row exp-today"><input type="radio" name="expRange" value="work" checked> <span>当天上班时段（<b id="expWorkStart">08:30</b> ~ 现在）</span></label>
+    <label class="exp-row exp-today"><input type="radio" name="expRange" value="day"> <span>当天全部（00:00 ~ 现在，包含当日全部数据）</span></label>
+    <label class="exp-row exp-today"><input type="radio" name="expRange" value="day24"> <span>当天全天画布（00:00 ~ 24:00，固定整天时间轴）</span></label>
+    <label class="exp-row exp-past hidden"><input type="radio" name="expRange" value="pwork"> <span>上班时段（<b id="expWorkRange">08:30 ~ 20:00</b>）</span></label>
+    <label class="exp-row exp-past hidden"><input type="radio" name="expRange" value="pday"> <span>全天（00:00 ~ 24:00，完整一天时间轴）</span></label>
     <div style="display:flex;align-items:center;gap:8px;margin:4px 0 8px;font-size:12px;">
       <span>图片宽度</span>
       <select id="expWidth">
@@ -382,7 +395,7 @@
         <option value="3">3× 宽</option>
       </select>
     </div>
-    <div class="exp-hint" id="exportHint">包含顶部整线指标、时间轴和当前筛选下的全部站点行；图片按 2× 分辨率生成，不会改变当前页面视野。导出当天等长时段时建议选 2× / 3× 宽度。</div>
+    <div class="exp-hint" id="exportHint">包含顶部整线指标（按所选导出日期重算）、时间轴和当前筛选下的全部站点行；图片按 2× 分辨率生成，不会改变当前页面视野。导出当天等长时段时建议选 2× / 3× 宽度。</div>
     <div class="lbtns">
       <button class="tbtn" id="exportCancel">取消</button>
       <button class="tbtn" id="exportOk" style="background:#1f6feb;border-color:#1f6feb;color:#fff;">导出 PNG</button>
@@ -549,6 +562,9 @@ function chWorkRole(ch) {
   return "";
 }
 
+/* 通道启用/禁用：disabled=true 时后台照常记录日志，前端不显示波形、不参与统计（缺省=启用） */
+function chDisabled(ch) { return !!(ch && ch.disabled); }
+
 /* 配对键：同站 startN 与 endN 按 id 后缀序号配对；其它按 var 配对（旧配置兼容） */
 function pairKeyOf(station, ch) {
   const m = /\.(?:start|end)(\d+)$/i.exec(ch.id || "");
@@ -568,6 +584,8 @@ function applyConfig(cfg) {
   S.stations = (cfg && cfg.stations) || [];
   S.channels = [];
   S.cylCache = new Map();
+  _alarmSpanCache = {};
+  _alarmLabelCache = {};
   const names = new Set();
   for (const st of S.stations) {
     names.add(st.name);
@@ -649,7 +667,7 @@ function buildRows() {
     // 同一气缸 开始工作(startN) + 结束工作(endN) 通道合并为一条线（工作=1 / 等待=0），按 id 后缀配对
     const liftGroups = new Map();
     for (const ch of S.channels) {
-      if (ch.station !== st.name) continue;
+      if (ch.station !== st.name || chDisabled(ch)) continue;
       if (ch.type === "lift") {
         const key = pairKeyOf(st.name, ch);
         if (!liftGroups.has(key)) liftGroups.set(key, []);
@@ -658,7 +676,7 @@ function buildRows() {
     }
     const doneKey = new Set();
     for (const ch of S.channels) {
-      if (ch.station !== st.name) continue;
+      if (ch.station !== st.name || chDisabled(ch)) continue;
       if (ch.type === "worktime" || ch.type === "alarm") continue; // 运行时长 / 报警通道不在主图显示（日志照常记录）
       if (ch.type === "lift") {
         const key = pairKeyOf(st.name, ch);
@@ -1373,7 +1391,7 @@ function drawLaneRow(ctx, lane, y, stationTag) {
 /* 站点报警区间（多个报警取并集）：[开始, 结束或 Infinity(报警中持续到当前)]，按数据长度缓存 */
 let _alarmSpanCache = {};
 function alarmIntervalsForStation(stName) {
-  const chs = S.channels.filter(c => c.station === stName && c.type === "alarm");
+  const chs = S.channels.filter(c => c.station === stName && c.type === "alarm" && !chDisabled(c));
   if (!chs.length) return [];
   let key = chs.length + ":";
   for (const c of chs) {
@@ -1423,7 +1441,7 @@ function currentAlarmStart(stName) {
 /* 站点报警标签区间（逐个报警通道：开始→结束或 Infinity），按数据长度缓存 */
 let _alarmLabelCache = {};
 function alarmLabelSpansForStation(stName) {
-  const chs = S.channels.filter(c => c.station === stName && c.type === "alarm");
+  const chs = S.channels.filter(c => c.station === stName && c.type === "alarm" && !chDisabled(c));
   if (!chs.length) return [];
   let key = chs.length + ":";
   for (const c of chs) {
@@ -1632,50 +1650,93 @@ function draw() {
 }
 
 /* ---------------- 导出完整图片（顶部指标 + 时间轴 + 全部站点行） ---------------- */
-function computeExportRange(mode) {
+function getLineWorkWindow() {
+  const lc = (S.cfg && S.cfg.line) || {};
+  const sm = parseHM(lc.startTime || lc.dayStart);
+  const em = parseHM(lc.endTime);
+  return { startMin: sm === null ? 8 * 60 + 30 : sm, endMin: em === null ? 20 * 60 : em };
+}
+function hmFromMin(min) {
+  return pad2(Math.floor(min / 60)) + ":" + pad2(min % 60);
+}
+function computeExportRange(mode, dateKey) {
+  const today = todayKey();
+  const dk = dateKey || today;
+  const [dayStart, dayEnd] = dayBoundsOf(dk);
   const now = Date.now();
-  const d0 = new Date();
-  d0.setHours(0, 0, 0, 0);
-  const dayStart = d0.getTime();
+  const ww = getLineWorkWindow();
+  if (dk !== today) {
+    if (mode === "pwork") {
+      return {
+        start: dayStart + ww.startMin * 60000,
+        end: dayStart + ww.endMin * 60000,
+        label: `${dk} 上班时段（${hmFromMin(ww.startMin)} ~ ${hmFromMin(ww.endMin)}）`,
+      };
+    }
+    return { start: dayStart, end: dayEnd, label: `${dk} 全天（00:00 ~ 24:00）` };
+  }
   if (mode === "day24") {
-    return { start: dayStart, end: dayStart + 86400000, label: "当天全天画布（00:00 ~ 24:00）" };
+    return { start: dayStart, end: dayEnd, label: "当天全天画布（00:00 ~ 24:00）" };
   }
   if (mode === "day") {
     return { start: dayStart, end: Math.max(now, dayStart + 60000), label: "当天全部（00:00 起）" };
   }
   if (mode === "work") {
-    let hh = 8, mm = 30;
-    const st = (S.cfg && S.cfg.line && S.cfg.line.startTime) || "";
-    const p = st ? parseHM(st) : null;
-    if (p !== null) { hh = Math.floor(p / 60); mm = p % 60; }
-    const ws = new Date(dayStart);
-    ws.setHours(hh, mm, 0, 0);
-    let start = ws.getTime();
+    const ws = dayStart + ww.startMin * 60000;
+    let start = ws;
     if (start >= now) start = dayStart;
-    const hhmm = String(hh).padStart(2, "0") + ":" + String(mm).padStart(2, "0");
-    return { start, end: Math.max(now, start + 60000), label: `当天上班时段（${hhmm} 起）` };
+    return { start, end: Math.max(now, start + 60000), label: `当天上班时段（${hmFromMin(ww.startMin)} 起）` };
   }
   return { start: S.viewStart, end: S.viewEnd, label: "当前视野" };
 }
 
-function exportFullImage(mode, widthMul) {
+/* 指定日期的整线指标（与顶部工具栏同口径），用于导出图片顶部信息 */
+function computeDayLineMetrics(dateKey) {
+  const dk = dateKey || todayKey();
+  const [ds, de] = dayBoundsOf(dk);
+  const m = computeLineMetrics(ds, de);
+  const lineCfg = (S.cfg && S.cfg.line) || {};
+  const ideal = Number(lineCfg.idealCycleSec) > 0 ? Number(lineCfg.idealCycleSec) : 360;
+  const yieldPct = (typeof lineCfg.yieldPct === "number") ? lineCfg.yieldPct : 100;
+  const onSt = lineCfg.onlineStation || "A1";
+  const offSt = lineCfg.offlineStation || "L";
+  const online = (m[onSt] && m[onSt].output) || 0;
+  const offline = (m[offSt] && m[offSt].output) || 0;
+  const wr = computeWorkSecondsForDay(dk, false);
+  const workSec = wr === null ? null : wr.totalSec;
+  const theo = (workSec !== null && ideal > 0) ? workSec / ideal : 0;
+  const oeeTxt = theo >= 1 ? ((offline / theo) * (yieldPct / 100) * 100).toFixed(1) + "%" : "--";
+  let bName = null, bMean = -1;
+  for (const name of Object.keys(m)) {
+    const mean = m[name].mean;
+    if (mean !== null && mean > bMean) { bMean = mean; bName = name; }
+  }
+  return {
+    online, offline, workSec, oeeTxt,
+    workHoursTxt: workSec === null ? "--" : (workSec / 3600).toFixed(2),
+    bottleneckTxt: bName ? `${bName}（${bMean.toFixed(1)}s）` : "--",
+  };
+}
+
+function exportFullImage(mode, widthMul, dateKey) {
   if (!S.ready || !S.canvasW || !S.rows.length) { toast("暂无可导出的波形"); return; }
   try {
     const wMul = Math.max(1, Math.min(3, Math.round(Number(widthMul) || 1)));
     const W = Math.round(S.canvasW * wMul), H = S.totalH;
     const now = new Date();
     const pad2 = (n) => String(n).padStart(2, "0");
+    const dk = dateKey || todayKey();
     const nowTxt = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())} `
       + `${pad2(now.getHours())}:${pad2(now.getMinutes())}:${pad2(now.getSeconds())}`;
-    const range = computeExportRange(mode || "view");
+    const range = computeExportRange(mode || "view", dk);
     const rangeTxt = `${fmtHMS(range.start)} ~ ${fmtHMS(range.end)}`;
-    const txtOf = (id) => (document.getElementById(id) || {}).textContent || "--";
+    const dm = computeDayLineMetrics(dk);
     const metrics = [
-      ["上线数量", txtOf("mOnline")],
-      ["下线数量", txtOf("mOffline")],
-      ["运行时长", txtOf("mRunTime")],
-      ["整线OEE", txtOf("mOee") + "（工时 " + txtOf("mWorkHours") + "h）"],
-      ["瓶颈站点", txtOf("mBottleneck")],
+      ["上线数量", String(dm.online)],
+      ["下线数量", String(dm.offline)],
+      ["运行时长", dm.workSec === null ? "--" : fmtDuration(dm.workSec)],
+      ["整线OEE", dm.oeeTxt + "（工时 " + dm.workHoursTxt + "h）"],
+      ["瓶颈站点", dm.bottleneckTxt],
     ];
 
     // 计算顶部信息栏布局（指标自动换行）
@@ -1768,7 +1829,7 @@ function exportFullImage(mode, widthMul) {
     ctx.drawImage(ax2, 0, Math.round(headerH * scale));
     ctx.drawImage(wv2, 0, Math.round((headerH + AXIS_H) * scale));
 
-    const fname = `CT节拍波形_${now.getFullYear()}${pad2(now.getMonth() + 1)}${pad2(now.getDate())}`
+    const fname = `CT节拍波形_${dk.replace(/-/g, "")}`
       + `_${pad2(now.getHours())}${pad2(now.getMinutes())}${pad2(now.getSeconds())}.png`;
     out.toBlob((blob) => {
       if (!blob) { toast("导出图片失败"); return; }
@@ -1786,14 +1847,36 @@ function exportFullImage(mode, widthMul) {
     toast("导出图片失败：" + e.message);
   }
 }
+function syncExportDateUi() {
+  const sel = document.getElementById("expDate");
+  const dk = (sel && sel.value) || todayKey();
+  const isToday = dk === todayKey();
+  document.querySelectorAll("#exportDialog .exp-today").forEach(el => el.classList.toggle("hidden", !isToday));
+  document.querySelectorAll("#exportDialog .exp-past").forEach(el => el.classList.toggle("hidden", isToday));
+  const target = document.querySelector(`#exportDialog input[name="expRange"][value="${isToday ? "work" : "pwork"}"]`);
+  if (target) target.checked = true;
+  const ww = getLineWorkWindow();
+  const el = document.getElementById("expWorkStart");
+  if (el) el.textContent = hmFromMin(ww.startMin);
+  const el2 = document.getElementById("expWorkRange");
+  if (el2) el2.textContent = hmFromMin(ww.startMin) + " ~ " + hmFromMin(ww.endMin);
+}
 function openExportDialog() {
   if (!S.ready || !S.canvasW || !S.rows.length) { toast("暂无可导出的波形"); return; }
-  let hh = 8, mm = 30;
-  const st = (S.cfg && S.cfg.line && S.cfg.line.startTime) || "";
-  const p = st ? parseHM(st) : null;
-  if (p !== null) { hh = Math.floor(p / 60); mm = p % 60; }
-  const el = document.getElementById("expWorkStart");
-  if (el) el.textContent = String(hh).padStart(2, "0") + ":" + String(mm).padStart(2, "0");
+  const sel = document.getElementById("expDate");
+  if (sel) {
+    const keys = availableDateKeys();
+    const today = todayKey();
+    sel.innerHTML = "";
+    for (const k of keys) {
+      const o = document.createElement("option");
+      o.value = k;
+      o.textContent = k + (k === today ? "（今天）" : "");
+      sel.appendChild(o);
+    }
+    sel.value = today;
+  }
+  syncExportDateUi();
   const ov = document.getElementById("exportOverlay");
   if (ov) ov.classList.remove("hidden");
 }
@@ -1806,9 +1889,13 @@ document.getElementById("exportCancel").onclick = closeExportDialog;
 document.getElementById("exportOk").onclick = () => {
   const sel = document.querySelector('input[name="expRange"]:checked');
   const wsel = document.getElementById("expWidth");
+  const dsel = document.getElementById("expDate");
+  const dk = (dsel && dsel.value) || todayKey();
   closeExportDialog();
-  exportFullImage(sel ? sel.value : "view", wsel ? wsel.value : 1);
+  exportFullImage(sel ? sel.value : "work", wsel ? wsel.value : 1, dk);
 };
+const expDateSel = document.getElementById("expDate");
+if (expDateSel) expDateSel.onchange = syncExportDateUi;
 document.getElementById("exportOverlay").addEventListener("click", (e) => {
   if (e.target === document.getElementById("exportOverlay")) closeExportDialog();
 });
@@ -1886,11 +1973,15 @@ function cleanConfig() {
     opcua: c.opcua || { port: 4840, publishingIntervalMs: 100 },
     stations: (c.stations || []).map(st => ({
       name: st.name, ip: st.ip,
-      channels: (st.channels || []).map(ch => ({
-        id: ch.id, var: ch.var, member: ch.member, type: ch.type,
-        label: ch.label, labels: ch.labels, ctEdge: ch.ctEdge, ctRole: ch.ctRole,
-        workRole: ch.workRole || "",
-      })),
+      channels: (st.channels || []).map(ch => {
+        const o = {
+          id: ch.id, var: ch.var, member: ch.member, type: ch.type,
+          label: ch.label, labels: ch.labels, ctEdge: ch.ctEdge, ctRole: ch.ctRole,
+          workRole: ch.workRole || "",
+        };
+        if (ch.disabled) o.disabled = true;
+        return o;
+      }),
     })),
   };
 }
@@ -2052,7 +2143,7 @@ function computeCycleStats(dates) {
   for (const st of S.stations) {
     const groups = new Map(); // pairKey -> {up, dn, label, key}
     for (const ch of S.channels) {
-      if (ch.station !== st.name || ch.type !== "lift") continue;
+      if (ch.station !== st.name || ch.type !== "lift" || chDisabled(ch)) continue;
       const key = pairKeyOf(st.name, ch);
       let g = groups.get(key);
       if (!g) { g = { up: null, dn: null, label: ch.label || ch.var, key }; groups.set(key, g); }
@@ -2128,15 +2219,16 @@ function computeCycleStats(dates) {
 }
 
 /* ---------------- 整线指标（上线/下线/OEE/瓶颈站点） ---------------- */
-function computeLineMetrics() {
+function computeLineMetrics(dayStartMs, dayEndMs) {
   const d0 = new Date();
   d0.setHours(0, 0, 0, 0);
-  const dayStart = d0.getTime();
+  const dayStart = (dayStartMs === undefined) ? d0.getTime() : dayStartMs;
+  const dayEnd = (dayEndMs === undefined) ? Infinity : dayEndMs;
   const res = {};
   for (const st of S.stations) {
     const groups = new Map();
     for (const ch of S.channels) {
-      if (ch.station !== st.name || ch.type !== "lift") continue;
+      if (ch.station !== st.name || ch.type !== "lift" || chDisabled(ch)) continue;
       const key = pairKeyOf(st.name, ch);
       let g = groups.get(key);
       if (!g) { g = { up: null, dn: null, key }; groups.set(key, g); }
@@ -2153,7 +2245,7 @@ function computeLineMetrics() {
       for (let k = 0; k < tl.ts.length; k++) {
         if (tl.vs[k] === 1) rise = tl.ts[k];
         else if (rise !== null) {
-          if (tl.ts[k] >= dayStart) {   // 只统计今日完成的周期
+          if (tl.ts[k] >= dayStart && tl.ts[k] < dayEnd) {   // 只统计指定日期内完成的周期
             dc++;
             // 瓶颈节拍按扣除休息时段后的纯用时
             durSum += Math.max(0, (tl.ts[k] - rise - restOverlapMs(rise, tl.ts[k])) / 1000);
@@ -2233,7 +2325,7 @@ function activeAlarmsList() {
   const out = [];
   for (const st of S.stations) {
     for (const c of S.channels) {
-      if (c.station !== st.name || c.type !== "alarm") continue;
+      if (c.station !== st.name || c.type !== "alarm" || chDisabled(c)) continue;
       const since = channelAlarmActiveSince(c);
       if (since === undefined) continue;
       out.push({ station: st.name, label: c.label || c.var, var: c.var, since });
@@ -2415,15 +2507,8 @@ function niceStep(raw) {
   return s * pow;
 }
 
-function drawStatsChart(canvas, series, noDataText) {
-  const dpr = window.devicePixelRatio || 1;
-  const W = Math.max(300, canvas.clientWidth);
-  const H = 190;
-  canvas.width = Math.round(W * dpr);
-  canvas.height = Math.round(H * dpr);
-  const ctx = canvas.getContext("2d");
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.clearRect(0, 0, W, H);
+/* 在任意 2D 上下文按 CSS 像素绘制统计折线图（页面显示与导出图片共用） */
+function paintStatsChart(ctx, W, H, series, noDataText) {
   ctx.fillStyle = P.bg;
   ctx.fillRect(0, 0, W, H);
 
@@ -2603,6 +2688,18 @@ function drawStatsChart(canvas, series, noDataText) {
   }
 }
 
+function drawStatsChart(canvas, series, noDataText) {
+  const dpr = window.devicePixelRatio || 1;
+  const W = Math.max(300, canvas.clientWidth);
+  const H = 190;
+  canvas.width = Math.round(W * dpr);
+  canvas.height = Math.round(H * dpr);
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+  paintStatsChart(ctx, W, H, series, noDataText);
+}
+
 function statsMode() {
   if (S._statsMode === "wait") return "wait";
   if (S._statsMode === "oee") return "oee";
@@ -2659,7 +2756,7 @@ function computeAlarmStats(dates) {
   const perStation = [];
   let totalCount = 0, activeCount = 0;
   for (const st of S.stations) {
-    const chs = S.channels.filter(c => c.station === st.name && c.type === "alarm");
+    const chs = S.channels.filter(c => c.station === st.name && c.type === "alarm" && !chDisabled(c));
     if (!chs.length) continue;
     let stCount = 0, stDurMs = 0, stActive = 0;
     for (const ch of chs) {
@@ -2717,7 +2814,7 @@ function computeStationCompletions() {
   for (const st of S.stations) {
     const groups = new Map();
     for (const ch of S.channels) {
-      if (ch.station !== st.name || ch.type !== "lift") continue;
+      if (ch.station !== st.name || ch.type !== "lift" || chDisabled(ch)) continue;
       const key = pairKeyOf(st.name, ch);
       let g = groups.get(key);
       if (!g) { g = { up: null, dn: null, key }; groups.set(key, g); }
@@ -3046,6 +3143,256 @@ window.addEventListener("resize", () => {
   if (!document.getElementById("statsOverlay").classList.contains("hidden")) renderStatsCharts();
 });
 
+/* ---------------- 统计页导出图片（按当前标签页 + 所选统计日期） ---------------- */
+const STATS_MODE_LABELS = { work: "工作时长", wait: "等待时长", oee: "按小时OEE", alarm: "报警统计" };
+
+function wrapCanvasText(ctx, text, maxW) {
+  const lines = [];
+  let cur = "";
+  for (const ch of String(text || "")) {
+    if (ch === "\n") { lines.push(cur); cur = ""; continue; }
+    const t = cur + ch;
+    if (cur && ctx.measureText(t).width > maxW) { lines.push(cur); cur = ch; }
+    else cur = t;
+  }
+  if (cur || !lines.length) lines.push(cur);
+  return lines;
+}
+function fitCanvasCell(ctx, text, maxW) {
+  let t = String(text === null || text === undefined ? "" : text);
+  if (ctx.measureText(t).width <= maxW) return t;
+  while (t.length > 1 && ctx.measureText(t + "…").width > maxW) t = t.slice(0, -1);
+  return t + "…";
+}
+
+function makeStatsTableBlock(mctx, W, M, CW, title, headers, rows, opts) {
+  opts = opts || {};
+  const fracs = (opts.colFracs && opts.colFracs.length === headers.length)
+    ? opts.colFracs : headers.map(() => 1 / headers.length);
+  const titleH = 26, headH = 24, rowH = 22, padBottom = 14;
+  const bodyRows = rows.length ? rows : [null];
+  const nRows = bodyRows.length + (opts.sumRow ? 1 : 0);
+  const h = titleH + headH + nRows * rowH + padBottom;
+  const colX = [];
+  let acc = M;
+  for (const f of fracs) { colX.push(acc); acc += f * CW; }
+  const colW = fracs.map(f => f * CW);
+  return {
+    h,
+    draw(ctx, y) {
+      ctx.textBaseline = "middle";
+      ctx.textAlign = "left";
+      ctx.fillStyle = P.strong;
+      ctx.font = "bold 13px 'Microsoft YaHei', sans-serif";
+      ctx.fillText(title, M, y + 14);
+      let ry = y + titleH;
+      ctx.font = "11px 'Microsoft YaHei', sans-serif";
+      ctx.fillStyle = P.muted;
+      headers.forEach((hd, i) => {
+        ctx.fillText(fitCanvasCell(ctx, hd, colW[i] - 10), colX[i] + 4, ry + headH / 2);
+      });
+      ctx.strokeStyle = P.line; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(M, ry + headH - .5); ctx.lineTo(M + CW, ry + headH - .5); ctx.stroke();
+      ry += headH;
+      ctx.font = "12px 'Microsoft YaHei', sans-serif";
+      for (const row of bodyRows) {
+        if (!row) {
+          ctx.fillStyle = P.muted;
+          ctx.fillText(fitCanvasCell(ctx, opts.emptyText || "暂无数据", CW - 8), M + 4, ry + rowH / 2);
+        } else {
+          ctx.fillStyle = P.text;
+          row.forEach((cell, i) => {
+            if (i < colX.length) ctx.fillText(fitCanvasCell(ctx, cell, colW[i] - 10), colX[i] + 4, ry + rowH / 2);
+          });
+        }
+        ry += rowH;
+        ctx.strokeStyle = P.grid;
+        ctx.beginPath(); ctx.moveTo(M, ry - .5); ctx.lineTo(M + CW, ry - .5); ctx.stroke();
+      }
+      if (opts.sumRow) {
+        ctx.font = "bold 12px 'Microsoft YaHei', sans-serif";
+        ctx.fillStyle = P.strong;
+        opts.sumRow.forEach((cell, i) => {
+          if (i < colX.length) ctx.fillText(fitCanvasCell(ctx, cell, colW[i] - 10), colX[i] + 4, ry + rowH / 2);
+        });
+        ry += rowH;
+        ctx.strokeStyle = P.line;
+        ctx.beginPath(); ctx.moveTo(M, ry - .5); ctx.lineTo(M + CW, ry - .5); ctx.stroke();
+      }
+    },
+  };
+}
+
+function makeStatsExportHeader(mctx, W, M, CW, modeLabel, dateLabel, nowTxt, summaryText) {
+  mctx.font = "12px 'Microsoft YaHei', sans-serif";
+  const sumLines = summaryText ? wrapCanvasText(mctx, summaryText, CW) : [];
+  const h = 58 + sumLines.length * 18 + 12;
+  return {
+    h,
+    draw(ctx, y) {
+      ctx.fillStyle = P.panel;
+      ctx.fillRect(0, y, W, h);
+      ctx.strokeStyle = P.line; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(0, y + h - .5); ctx.lineTo(W, y + h - .5); ctx.stroke();
+      ctx.textBaseline = "middle";
+      ctx.textAlign = "left";
+      ctx.fillStyle = P.strong;
+      ctx.font = "bold 18px 'Microsoft YaHei', sans-serif";
+      const titleTxt = "CT 节拍统计 — " + modeLabel + "（" + dateLabel + "）";
+      ctx.fillText(fitCanvasCell(ctx, titleTxt, CW - 230), M, y + 26);
+      ctx.textAlign = "right";
+      ctx.fillStyle = P.muted;
+      ctx.font = "10px Consolas, monospace";
+      ctx.fillText("导出时间 " + nowTxt, W - M, y + 27);
+      let ty = y + 52;
+      ctx.textAlign = "left";
+      ctx.font = "12px 'Microsoft YaHei', sans-serif";
+      ctx.fillStyle = P.text;
+      for (const ln of sumLines) { ctx.fillText(ln, M, ty); ty += 18; }
+    },
+  };
+}
+
+function exportStatsImage() {
+  if (!S.cfg) { toast("暂无可导出的统计数据"); return; }
+  try {
+    const mode = statsMode();
+    const modeLabel = STATS_MODE_LABELS[mode] || "统计";
+    const dateLabel = statsDateLabel();
+    const W = 1400, M = 20, CW = W - 2 * M;
+    const now = new Date();
+    const timeTag = `${pad2(now.getHours())}${pad2(now.getMinutes())}${pad2(now.getSeconds())}`;
+    const nowTxt = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())} `
+      + `${pad2(now.getHours())}:${pad2(now.getMinutes())}:${pad2(now.getSeconds())}`;
+    const mctx = document.createElement("canvas").getContext("2d");
+    const blocks = [];
+    let summaryText = "";
+
+    if (mode === "work" || mode === "wait") {
+      const meta = S._stats || computeCycleStats(selectedDateSet());
+      const stats = meta.list || [];
+      const waitMode = mode === "wait";
+      const stKey = waitMode ? "waitStats" : "stats";
+      const ptKey = waitMode ? "waitPoints" : "points";
+      const topLabel = waitMode ? "平均等待 Top3 站点" : "平均耗时 Top3 站点";
+      const ranked = stats.filter(s => s[stKey].count > 0)
+        .sort((a, b) => b[stKey].mean - a[stKey].mean).slice(0, 3);
+      summaryText = ranked.length
+        ? topLabel + "：" + ranked.map((s, i) =>
+            `${i + 1}. ${s.station} 平均 ${fmtS(s[stKey].mean)}s（${s[stKey].count} 次）`).join("　")
+        : topLabel + "：暂无数据";
+      summaryText += `　已忽略 <${meta.minSec}s 异常周期：${meta.ignoredTotal} 次`;
+      blocks.push(makeStatsExportHeader(mctx, W, M, CW, modeLabel, dateLabel, nowTxt, summaryText));
+      const noDataText = waitMode ? "暂无数据（尚无 结束→开始 等待记录）" : "暂无数据（尚无完整的 开始→结束 周期）";
+      for (const st of stats) {
+        const stt = st[stKey] || st.stats;
+        const titleText = `${st.station}　平均 ${fmtS(stt.mean)}s（${stt.count} 次）`;
+        const seriesView = st.series.map(s => ({
+          label: s.label, color: s.color, points: s[ptKey] || [],
+        }));
+        blocks.push({
+          h: 26 + 190 + 16,
+          draw(ctx, y) {
+            ctx.textAlign = "left";
+            ctx.textBaseline = "middle";
+            ctx.fillStyle = P.strong;
+            ctx.font = "bold 13px 'Microsoft YaHei', sans-serif";
+            ctx.fillText(titleText, M, y + 14);
+            ctx.strokeStyle = P.line; ctx.lineWidth = 1;
+            ctx.beginPath(); ctx.moveTo(M, y + 26.5); ctx.lineTo(M + CW, y + 26.5); ctx.stroke();
+            ctx.save();
+            ctx.translate(M, y + 26);
+            paintStatsChart(ctx, CW, 190, seriesView, noDataText);
+            ctx.restore();
+          },
+        });
+      }
+    } else if (mode === "oee") {
+      const s = computeHourlyOee();
+      const workTxt = s.workSec === null ? "--" : fmtDuration(s.workSec);
+      const oeeTxt = s.overall === null ? "--" : s.overall.toFixed(1) + "%";
+      summaryText = `按小时 OEE（${dateLabel}）　运行时长 ${workTxt}　理论产能 ${s.theo.toFixed(2)} 件`
+        + `　理论节拍 ${s.ideal}s　良率 ${s.yieldPct}%　整线OEE ${oeeTxt}`;
+      blocks.push(makeStatsExportHeader(mctx, W, M, CW, modeLabel, dateLabel, nowTxt, summaryText));
+      if (!s.days.length || !s.workSec) {
+        blocks.push(makeStatsTableBlock(mctx, W, M, CW, "按小时 OEE", ["提示"], [],
+          { colFracs: [1], emptyText: "暂无足够数据：所选日期尚未到上班时间，或运行时长信号无记录" }));
+      } else {
+        for (const day of s.days) {
+          const rows = day.hourly.map(r => [
+            r.hour, String(r.output), fmtDuration(r.workSec), r.theo.toFixed(2),
+            r.oee === null ? "—" : r.oee.toFixed(1) + "%",
+          ]);
+          const dayOeeTxt = day.oee === null ? "—" : day.oee.toFixed(1) + "%";
+          blocks.push(makeStatsTableBlock(mctx, W, M, CW,
+            `${day.date} 按小时 OEE（下线站 ${s.offline}）`,
+            ["小时", "产量(件)", "运行时长", "理论产能(件)", "OEE(%)"],
+            rows,
+            {
+              colFracs: [0.24, 0.19, 0.19, 0.19, 0.19],
+              sumRow: ["当日合计", String(day.output), fmtDuration(day.workSec), day.theo.toFixed(2), dayOeeTxt],
+            }));
+        }
+      }
+    } else {
+      const s = computeAlarmStats();
+      summaryText = `报警统计（${dateLabel}）　总触发次数 ${s.totalCount}　当前报警中 ${s.activeCount} 个`;
+      blocks.push(makeStatsExportHeader(mctx, W, M, CW, modeLabel, dateLabel, nowTxt, summaryText));
+      const stRows = s.perStation.map((x, i) => [
+        String(i + 1), x.name, String(x.count), (x.durMs / 1000).toFixed(1), String(x.active),
+      ]);
+      blocks.push(makeStatsTableBlock(mctx, W, M, CW, "分站报警次数",
+        ["排名", "站点", "报警次数", "累计时长(s)", "报警中"], stRows,
+        { colFracs: [0.1, 0.3, 0.2, 0.2, 0.2], emptyText: "暂无报警触发记录" }));
+      const trig = s.perCh.filter(x => x.count > 0 || x.active);
+      const chRows = trig.map((x, i) => [
+        String(i + 1), x.station, x.label + (x.active ? " [报警中]" : ""), x.var,
+        String(x.count), (x.durMs / 1000).toFixed(1), x.lastTrig ? fmtDT(x.lastTrig) : "—",
+      ]);
+      blocks.push(makeStatsTableBlock(mctx, W, M, CW, "报警变量明细（仅显示有触发的）",
+        ["#", "站点", "报警", "GVL 变量名", "触发次数", "累计时长(s)", "最近触发"], chRows,
+        { colFracs: [0.05, 0.08, 0.22, 0.31, 0.1, 0.12, 0.12], emptyText: "暂无报警触发记录" }));
+    }
+
+    let totalH = 0;
+    for (const b of blocks) totalH += b.h;
+    let scale = Math.min(2, 16000 / W, 16000 / totalH, Math.sqrt(64e6 / (W * totalH)));
+    if (!(scale > 0.5)) scale = 0.5;
+    const out = document.createElement("canvas");
+    out.width = Math.max(1, Math.round(W * scale));
+    out.height = Math.max(1, Math.round(totalH * scale));
+    const ctx = out.getContext("2d");
+    ctx.setTransform(scale, 0, 0, scale, 0, 0);
+    ctx.fillStyle = P.bg;
+    ctx.fillRect(0, 0, W, totalH);
+    let y = 0;
+    for (const b of blocks) {
+      ctx.save();
+      b.draw(ctx, y);
+      ctx.restore();
+      y += b.h;
+    }
+    const datesTag = Array.from(selectedDateSet()).sort()
+      .map(d => d.replace(/-/g, "")).join("-") || "nodate";
+    const fname = `CT节拍统计_${modeLabel}_${datesTag}_${timeTag}.png`;
+    out.toBlob((blob) => {
+      if (!blob) { toast("导出统计图片失败"); return; }
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = fname;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 4000);
+      toast("已导出统计图片：" + fname);
+    }, "image/png");
+  } catch (e) {
+    toast("导出统计图片失败：" + e.message);
+  }
+}
+document.getElementById("statsExportImg").onclick = exportStatsImage;
+
 /* ---------------- 渲染循环 ---------------- */
 function loop() {
   requestAnimationFrame(loop);
@@ -3142,6 +3489,11 @@ function handleServerMessage(msg) {
       if (!overlayEl.classList.contains("hidden")) {
         if (wcfg) wcfg.auth = JSON.parse(JSON.stringify((S.cfg && S.cfg.auth) || {}));
         if (typeof renderUserManagement === "function") renderUserManagement();
+      }
+      // 统计弹窗若开着：禁用/启用通道后按最新配置重算统计
+      if (!document.getElementById("statsOverlay").classList.contains("hidden")) {
+        S._stats = computeCycleStats(S._statsDates);
+        renderStatsCharts();
       }
       break;
     case "history":
@@ -3523,6 +3875,19 @@ function makeInput(value, placeholder, cls) {
   return inp;
 }
 
+/* 通道启用/禁用切换按钮（默认启用；禁用后后台仍记录日志，前端不显示且不参与统计） */
+function makeEnableBtn(ch, onToggle) {
+  const btn = document.createElement("button");
+  const disabled = !!ch.disabled;
+  btn.className = "enbtn " + (disabled ? "off" : "on");
+  btn.textContent = disabled ? "禁用" : "启用";
+  btn.title = disabled
+    ? "当前已禁用，点击启用（保存后生效）"
+    : "当前已启用，点击禁用（保存后生效；后台仍记录日志，前端不显示波形、不参与统计）";
+  btn.onclick = () => { ch.disabled = !disabled; onToggle(); };
+  return btn;
+}
+
 function renderSettings() {
   const host = document.getElementById("stList");
   host.innerHTML = "";
@@ -3590,10 +3955,11 @@ function renderSettings() {
     const tab = document.createElement("table");
     tab.className = "chtab";
     tab.innerHTML = `<tr><th style="width:22px"></th><th>显示名</th><th>GVL 变量名</th>
-      <th style="width:88px">成员</th><th style="width:32px"></th><th style="width:120px">开始/结束</th><th style="width:40px"></th></tr>`;
+      <th style="width:88px">成员</th><th style="width:32px"></th><th style="width:120px">开始/结束</th><th style="width:56px">启用</th><th style="width:40px"></th></tr>`;
     (st.channels || []).forEach((ch, chIdx) => {
       if (ch.type === "alarm" || ch.workRole === "alarm") return; // 报警在「报警配置」页管理
       const tr = document.createElement("tr");
+      if (ch.disabled) tr.classList.add("row-disabled");
 
       // 通道拖动把手
       const tdHandle = document.createElement("td");
@@ -3677,13 +4043,17 @@ function renderSettings() {
       };
       tdRole.appendChild(roleSel);
 
+      const tdEn = document.createElement("td");
+      tdEn.className = "td-en";
+      tdEn.appendChild(makeEnableBtn(ch, renderSettings));
+
       const tdDel = document.createElement("td");
       const del = document.createElement("button");
       del.className = "delbtn"; del.textContent = "✕";
       del.onclick = () => { st.channels.splice(chIdx, 1); renderSettings(); };
       tdDel.appendChild(del);
 
-      tr.append(tdHandle, tdLabel, tdVar, tdMember, tdPick, tdRole, tdDel);
+      tr.append(tdHandle, tdLabel, tdVar, tdMember, tdPick, tdRole, tdEn, tdDel);
       tab.appendChild(tr);
     });
     card.appendChild(tab);
@@ -3727,9 +4097,10 @@ function renderAlarmSettings() {
     card.appendChild(head);
     const tab = document.createElement("table");
     tab.className = "chtab";
-    tab.innerHTML = '<tr><th>显示名</th><th>GVL 变量名</th><th style="width:32px"></th><th style="width:40px"></th></tr>';
+    tab.innerHTML = '<tr><th>显示名</th><th>GVL 变量名</th><th style="width:32px"></th><th style="width:56px">启用</th><th style="width:40px"></th></tr>';
     for (const ch of alarms) {
       const tr = document.createElement("tr");
+      if (ch.disabled) tr.classList.add("row-disabled");
       const tdLab = document.createElement("td");
       const lab = makeInput(ch.label || "", "显示名");
       lab.oninput = () => { ch.label = lab.value; };
@@ -3755,6 +4126,9 @@ function renderAlarmSettings() {
         });
       };
       tdPick.appendChild(pickBtn);
+      const tdEn = document.createElement("td");
+      tdEn.className = "td-en";
+      tdEn.appendChild(makeEnableBtn(ch, renderAlarmSettings));
       const tdDel = document.createElement("td");
       const del = document.createElement("button");
       del.className = "delbtn";
@@ -3765,7 +4139,7 @@ function renderAlarmSettings() {
         renderAlarmSettings();
       };
       tdDel.appendChild(del);
-      tr.append(tdLab, tdVar, tdPick, tdDel);
+      tr.append(tdLab, tdVar, tdPick, tdEn, tdDel);
       tab.appendChild(tr);
     }
     card.appendChild(tab);
@@ -3875,7 +4249,7 @@ function collectSettings() {
         msgEl.textContent = `通道 ${ch.label || ch.id} 缺少变量名/成员`;
         return null;
       }
-      outSt.channels.push({
+      const outCh = {
         id: ch.id, var: varName, member,
         type: isAlarm ? "alarm" : (ch.type || "lift"),
         label: (ch.label || ch.id).trim(),
@@ -3883,7 +4257,9 @@ function collectSettings() {
         ctEdge: ch.ctEdge || "",
         ctRole: ch.ctRole || "",
         workRole: ch.workRole || "",
-      });
+      };
+      if (ch.disabled) outCh.disabled = true;
+      outSt.channels.push(outCh);
     }
     cfg.stations.push(outSt);
   }
