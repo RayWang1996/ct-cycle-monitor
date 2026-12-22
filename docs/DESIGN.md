@@ -30,6 +30,11 @@ ct-wave.html（单页前端，原生 Canvas，无外部依赖）
 - **alarm 通道**：`type=alarm`、`workRole=alarm`、`member` 为空 → 直接订阅 GVL 中的独立 BOOL 报警变量；不参与周期配对与统计，主图不画泳道，而是以站点级红色阴影与名称叠加显示
 - **worktime 通道**：顶层 `runtime` 配置（运行时长统计信号），不在站点通道中；用于计算工时、OEE、关灯休息区间
 - **disabled 字段（可选，缺省=启用）**：通道级纯展示/统计开关。后端仍照常订阅并写日志（不参与重连判定）；前端不画泳道，且该通道被排除在周期/产量/等待/OEE/瓶颈/报警统计与报警阴影/报警列表、Excel 报表之外。同一气缸只禁用一条（开始或结束）时，另一条按单通道波形显示，且因配对不完整不参与周期统计
+- **判定条件（`invert` / `cond`，二选一互斥）**：决定变量原始值何时算逻辑 TRUE，只在采集端 raw→逻辑值边界换算（`to_logical(ch, raw)`）：
+  - BOOL：`invert`（可选布尔，缺省=false 即 ON）—— ON = 变量为 1 时逻辑 TRUE；OFF（`invert: true`）= 变量为 0 时逻辑 TRUE
+  - 数值 / 字符串：`cond: {op, value}`，`op` ∈ `eq/ne/gt/ge/lt/le`（界面 `= ≠ > ≥ < ≤`）；`value` 为字符串时只允许 `eq/ne`；条件成立 → 1，优先于 `invert`
+  - 日志、页面、统计、报表看到的都只是逻辑值 0/1；修改判定/极性/变量会引起重连生效，历史日志不回溯改写
+- **变量集（`varSet`，可选，缺省 GVL）与成员路径**：变量定位 = PLC `Application.GlobalVars` 下 GVL 名 `varSet` + 变量名 `var` + 成员路径 `member`；`member` 可留空（变量节点本身即信号），支持多层点分路径（`Station.mode.Auto`）与数组下标（`HMI_BTN[1]`）；`GlobalVars` 不可浏览时回退仅 `GVL` 路径
 
 ### 2.2 纯文本按天日志
 
@@ -57,7 +62,7 @@ ct-wave.html（单页前端，原生 Canvas，无外部依赖）
 
 ### 3.2 多站 OPC UA 细节
 
-- 中文变量名的 OPC UA NodeId 底层可能是 GBK 字节，不能手拼 NodeId；通过 DeviceSet → PLC → GVL 逐级浏览并按名称匹配，再读子成员节点
+- 中文变量名的 OPC UA NodeId 底层可能是 GBK 字节，不能手拼 NodeId；通过 DeviceSet → PLC → `Application.GlobalVars` 下的 GVL 逐级浏览并按显示名匹配（数组元素用 NodeId 尾部 `[i]` 下标区分同名兄弟），再逐级读成员节点；子节点只保留 `|var|` 节点（过滤 `|vprop|` 属性噪声）
 - 多个 PLC 可能使用相同设备名与相同变量名（NodeId 字符串完全相同）：订阅回调映射**必须按站隔离**（每站独立 map/handler），否则通知会串站
 - 采集服务只读，不实现写节点；启动时某个站连接失败会每 5 秒重试，不影响其他站点
 
@@ -90,7 +95,10 @@ ct-wave.html（单页前端，原生 Canvas，无外部依赖）
 | `GET /` | 前端页面（单文件 `ct-wave.html`） |
 | `GET /ws` | WebSocket：`load` → `config` / `history`（分块）/ `historyDone`(baseline, current) → `events`；`login` / `logout` / `saveConfig` / `userOp` 等 |
 | `GET /api/export` | 下载保留期全量日志生成的 Excel 报表（缺 openpyxl 返回 501） |
-| `GET /api/browse?ip=...&var=...` | 浏览站点 OPC UA 变量树（配置弹窗 ⋯ 按钮使用，两级懒加载） |
+| `GET /api/browse?ip=...` | 变量树顶层：`GlobalVars` 下的 GVL 变量集列表（GlobalVars 不可浏览时回退 `["GVL"]`） |
+| `GET /api/browse?ip=...&set=GVL` | 该 GVL 下变量列表：`{children:[显示名…], nodes:[{name, hasKids}…]}` |
+| `GET /api/browse?ip=...&set=GVL&path=0.2.1` | 按过滤后子节点序号逐级下钻，返回该节点一层子节点（同结构） |
+| `GET /api/browse?ip=...&set=GVL&path=0.2.1&node=1` | 选中节点才读：`{name, valType: bool/number/string/other, value, dtype}`（判定条件编辑器用）；旧 `&var=<变量名>` 兼容（默认 GVL） |
 
 WebSocket 连接建立后客户端发送 `{"type":"load","sinceTs":0}` 拉取全量历史，服务端分块推送 `history` 后发送 `historyDone`；随后只推送增量 `events`。
 
@@ -100,7 +108,8 @@ WebSocket 连接建立后客户端发送 `{"type":"load","sinceTs":0}` 拉取全
 - 密码只存 PBKDF2-SHA256 哈希（`pbkdf2_sha256$<迭代>$<salt>$<hash>`）；旧明文密码启动时自动迁移
 - 角色：`admin` / `engineer` / `operator`；内置管理员拥有全权限；管理员（非内置）不可创建管理员；工程师只能管理操作员；操作员仅可修改运行时长信号与上下班时间
 - 前端按角色隐藏/禁用区块，后端 `saveConfig` / `userOp` 逐项校验新旧配置差异
-- 订阅相关配置变化（站点/通道/变量/opcua/runtime）自动重连 PLC；仅显示名等变化不重连
+- 订阅相关配置变化（站点/通道/变量/变量集/成员/判定条件与极性/opcua/runtime）自动重连 PLC；仅显示名等变化不重连
+- 前端按变量类型自动切换判定编辑器（BOOL → ON/OFF；数值 → `= ≠ > ≥ < ≤` + 数值；字符串 → `= ≠` + 文本）；变量名输入框只读（只能变量树选择）；成员可留空
 
 ## 7. 前端渲染
 
@@ -110,6 +119,7 @@ WebSocket 连接建立后客户端发送 `{"type":"load","sinceTs":0}` 拉取全
 - 工具栏「报警中：N」每秒统计全部站点当前报警变量数，悬停/点击弹窗列出站点、报警名与已持续时长
 - 图片导出：离屏 Canvas 2× 重绘顶部整线指标 + 时间轴 + 全部站点行；可选导出日期（今天：当前视野/上班时段/当天全部/全天画布；历史日期：上班时段/全天）与宽度（1×/2×/3×），顶部指标按所选日期重算，不改变当前视野
 - 统计页导出图片：纯 Canvas 把当前标签页（工作时长/等待时长/按小时 OEE/报警统计）按所选统计日期整页渲染为一张 PNG（标题+汇总+各站折线图或表格；报警统计含每日按小时报警汇总），缩放/像素上限保护与主图导出一致
+- 默认主题为亮色线条（☀ 暗色 / ☾ 亮色 / ▦ 填充色块三态切换，localStorage 记忆）
 
 ## 8. 已知限制 / 可扩展点
 

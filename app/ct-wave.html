@@ -261,8 +261,9 @@
         <h4>运行时长统计信号（置顶·独立配置，不与站点通道混放）</h4>
         <label class="row-input">站点 <input type="text" id="rtStation" style="width:56px"></label>
         <label class="row-input">IP <input type="text" id="rtIp" style="width:130px"></label>
-        <label class="row-input">GVL 变量名 <input type="text" id="rtVar" style="width:130px"></label>
+        <label class="row-input">GVL 变量名 <input type="text" id="rtVar" style="width:130px" readonly placeholder="点 ⋯ 从变量树选择"></label>
         <label class="row-input">成员 <input type="text" id="rtMember" style="width:130px"></label>
+        <label class="row-input">判定 <span id="rtCond"></span></label>
         <button class="addbtn" id="rtPickBtn" title="从该 IP 的 OPC UA 变量树选择" style="padding:1px 8px;">⋯</button>
       </div>
       <div class="sec" id="secLine">
@@ -484,7 +485,7 @@ let P = PALETTES.dark;
 
 const S = {
   cfg: null,
-  theme: "dark",
+  theme: "light",
   stations: [],
   channels: [],
   everSeen: new Set(),
@@ -566,8 +567,9 @@ function chWorkRole(ch) {
   if (ch.workRole === "start" || ch.workRole === "end") return ch.workRole;
   const m = /\.(start|end)\d+$/i.exec(ch.id || "");
   if (m) return m[1].toLowerCase();
-  if (ch.member === "WP_Done") return "start";
-  if (ch.member === "HP_Done") return "end";
+  const lastMember = String(ch.member || "").split(".").pop();
+  if (lastMember === "WP_Done") return "start";
+  if (lastMember === "HP_Done") return "end";
   return "";
 }
 
@@ -2009,6 +2011,8 @@ function cleanConfig() {
           label: ch.label, labels: ch.labels, ctEdge: ch.ctEdge, ctRole: ch.ctRole,
           workRole: ch.workRole || "",
         };
+        if (ch.varSet && ch.varSet !== "GVL") o.varSet = ch.varSet;
+        copyCond(o, ch);
         if (ch.disabled) o.disabled = true;
         return o;
       }),
@@ -3822,12 +3826,14 @@ document.getElementById("loginUser").addEventListener("keydown", (e) => {
   if (e.key === "Enter") document.getElementById("loginPass").focus();
 });
 
-/* ---------------- 变量树选择（配置弹窗 ⋯ 按钮；按 IP 自动搜索 GVL 变量/成员，两级懒加载） ---------------- */
-const treeTopCache = new Map();       // ip -> data
-const treeChildrenCache = new Map();  // ip|var -> [member names]
-const treeExpanded = new Set();       // ip|var
-let treePickCb = null;
-let treeCurrent = null;               // { ip, data }
+/* ---------------- 变量树选择（配置弹窗 ⋯ 按钮；按 IP 搜索 Application.GlobalVars 下的 GVL 变量集 → 变量 → 任意层成员，递归懒加载） ---------------- */
+const treeTopCache = new Map();       // ip -> [变量集名（GVL 等）]
+const treeChildrenCache = new Map();  // ip|变量集|pathKey -> [{name, hasKids}]（pathKey "" = 变量集本身；"1.2" = 子节点序号路径）
+const treeNodeInfoCache = new Map();  // ip|变量集|pathKey -> {valType, value, dtype}（选中叶子时才读）
+const treeExpanded = new Set();       // "n:" + ip|变量集|pathKey
+let treePickCb = null;                // (setName, varName, memberPath, info) => void
+let treeCurrent = null;               // { ip, sets }
+let rtVarSet = "";                    // 运行时长信号所选变量集（仅非 GVL 才写入配置）
 
 function closeTreePicker() {
   document.getElementById("treeOverlay").classList.add("hidden");
@@ -3839,108 +3845,188 @@ async function loadTreeTop(ip) {
   const resp = await fetch("/api/browse?ip=" + encodeURIComponent(ip));
   const data = await resp.json();
   if (!data.ok) throw new Error(data.error || "搜索失败");
-  treeTopCache.set(ip, data);
+  const sets = data.items || [];
+  treeTopCache.set(ip, sets);
+  return sets;
+}
+async function loadTreeLevel(ip, setName, pathKey) {
+  const key = ip + "|" + setName + "|" + pathKey;
+  if (treeChildrenCache.has(key)) return treeChildrenCache.get(key);
+  const url = "/api/browse?ip=" + encodeURIComponent(ip) + "&set=" + encodeURIComponent(setName) +
+    (pathKey ? "&path=" + encodeURIComponent(pathKey) : "");
+  const resp = await fetch(url);
+  const data = await resp.json();
+  if (!data.ok) throw new Error(data.error || "加载变量失败");
+  const nodes = Array.isArray(data.nodes) ? data.nodes
+    : (data.children || []).map(n => ({ name: n, hasKids: false }));
+  treeChildrenCache.set(key, nodes);
+  return nodes;
+}
+/* 选中叶子时才读变量类型/当前值（判定条件编辑器用） */
+async function loadTreeNodeInfo(ip, setName, pathKey) {
+  const key = ip + "|" + setName + "|" + pathKey;
+  if (treeNodeInfoCache.has(key)) return treeNodeInfoCache.get(key);
+  const url = "/api/browse?ip=" + encodeURIComponent(ip) + "&set=" + encodeURIComponent(setName) +
+    "&path=" + encodeURIComponent(pathKey) + "&node=1";
+  const resp = await fetch(url);
+  const data = await resp.json();
+  if (!data.ok) throw new Error(data.error || "读取变量类型失败");
+  treeNodeInfoCache.set(key, data);
   return data;
 }
-async function loadTreeChildren(ip, varName) {
-  const key = ip + "|" + varName;
-  if (treeChildrenCache.has(key)) return treeChildrenCache.get(key);
-  const resp = await fetch("/api/browse?ip=" + encodeURIComponent(ip) + "&var=" + encodeURIComponent(varName));
-  const data = await resp.json();
-  if (!data.ok) throw new Error(data.error || "加载成员失败");
-  const kids = data.children || [];
-  treeChildrenCache.set(key, kids);
-  return kids;
+function treeRow(arrowText, text) {
+  const row = document.createElement("div");
+  row.className = "trow";
+  const arrow = document.createElement("span");
+  arrow.className = "tarrow";
+  arrow.textContent = arrowText;
+  const nm = document.createElement("span");
+  nm.textContent = text;
+  row.appendChild(arrow);
+  row.appendChild(nm);
+  return row;
 }
-function renderTree(data) {
+function treeMuted(text) {
+  const d = document.createElement("div");
+  d.className = "tmuted";
+  d.textContent = text;
+  return d;
+}
+/* 已加载缓存里是否有匹配 q 的后代（含节点自身名） */
+function treeHasLoadedMatch(ip, setName, pathKey, q) {
+  const list = treeChildrenCache.get(ip + "|" + setName + "|" + pathKey);
+  if (!list) return false;
+  for (let i = 0; i < list.length; i++) {
+    const childPath = pathKey ? pathKey + "." + i : String(i);
+    if (list[i].name.toLowerCase().includes(q)) return true;
+    if (treeHasLoadedMatch(ip, setName, childPath, q)) return true;
+  }
+  return false;
+}
+/* 递归渲染一层子节点；names = 从变量名开始的路径段（names[0]=变量名，其余=成员路径段） */
+function renderTreeLevel(parentEl, ip, setName, pathKey, list, names, q, setMatch) {
+  for (let i = 0; i < list.length; i++) {
+    const nd = list[i];
+    const childPath = pathKey ? pathKey + "." + i : String(i);
+    const childNames = names.concat(nd.name);
+    const expKey = "n:" + ip + "|" + setName + "|" + childPath;
+    const nameMatch = !q || nd.name.toLowerCase().includes(q);
+    const subMatch = !!q && !setMatch && treeHasLoadedMatch(ip, setName, childPath, q);
+    if (q && !setMatch && !nameMatch && !subMatch) continue;
+    const expanded = nd.hasKids && (treeExpanded.has(expKey) || (!!q && subMatch));
+    const wrap = document.createElement("div");
+    const head = treeRow(nd.hasKids ? (expanded ? "▾" : "▸") : "·", nd.name);
+    head.onclick = async () => {
+      if (!nd.hasKids) {
+        let info = null;
+        try {
+          info = await loadTreeNodeInfo(ip, setName, childPath);
+        } catch (err) {
+          toast("读取变量类型失败: " + (err && err.message ? err.message : err));
+          return;
+        }
+        pickTreeItem(setName, childNames[0], childNames.slice(1).join("."), info);
+        return;
+      }
+      if (treeExpanded.has(expKey)) {
+        treeExpanded.delete(expKey);
+        renderTree(treeCurrent.sets);
+        return;
+      }
+      treeExpanded.add(expKey);
+      renderTree(treeCurrent.sets);
+      if (!treeChildrenCache.has(ip + "|" + setName + "|" + childPath)) {
+        try {
+          await loadTreeLevel(ip, setName, childPath);
+          if (treeCurrent && treeCurrent.ip === ip) renderTree(treeCurrent.sets);
+        } catch (err) {
+          treeExpanded.delete(expKey);
+          toast("加载成员失败: " + (err && err.message ? err.message : err));
+          if (treeCurrent && treeCurrent.ip === ip) renderTree(treeCurrent.sets);
+        }
+      }
+    };
+    wrap.appendChild(head);
+    if (expanded) {
+      const kidsEl = document.createElement("div");
+      kidsEl.className = "tkids";
+      const kids = treeChildrenCache.get(ip + "|" + setName + "|" + childPath);
+      if (kids === undefined) {
+        kidsEl.appendChild(treeMuted("加载成员中…"));
+      } else if (!kids.length) {
+        kidsEl.appendChild(treeMuted("（无子成员）"));
+      } else {
+        renderTreeLevel(kidsEl, ip, setName, childPath, kids, childNames, q, setMatch);
+      }
+      wrap.appendChild(kidsEl);
+    }
+    parentEl.appendChild(wrap);
+  }
+}
+function renderTree(sets) {
   const body = document.getElementById("treeBody");
+  if (!treeCurrent) return;
   body.innerHTML = "";
-  if (!data.items || !data.items.length) {
-    body.innerHTML = '<div class="tmuted">该站 GVL 下没有变量</div>';
+  if (!sets || !sets.length) {
+    body.appendChild(treeMuted("该站 Application.GlobalVars 下没有变量集"));
     return;
   }
   const ip = treeCurrent.ip;
   const q = document.getElementById("treeSearch").value.trim().toLowerCase();
-  for (const rawName of data.items) {
-    const name = (typeof rawName === "string") ? rawName : rawName.name;
-    const key = ip + "|" + name;
-    const kids = treeChildrenCache.get(key) || null;
-    const expanded = treeExpanded.has(key);
-    const nameMatch = !q || name.toLowerCase().includes(q);
-    const kidMatch = !!(kids && kids.some(k => k.toLowerCase().includes(q)));
-    if (q && !nameMatch && !kidMatch) continue;
-    const node = document.createElement("div");
-    const head = document.createElement("div");
-    head.className = "trow";
-    const arrow = document.createElement("span");
-    arrow.className = "tarrow";
-    arrow.textContent = expanded ? "▾" : "▸";
-    const nm = document.createElement("span");
-    nm.textContent = name;
-    head.appendChild(arrow);
-    head.appendChild(nm);
+  for (const setName of sets) {
+    const pathKey = "";
+    const sExpKey = "n:" + ip + "|" + setName + "|";
+    const setMatch = !q || setName.toLowerCase().includes(q);
+    const subMatch = !!q && !setMatch && treeHasLoadedMatch(ip, setName, "", q);
+    if (q && !setMatch && !subMatch) continue;
+    const expanded = treeExpanded.has(sExpKey) || (!!q && subMatch);
+    const wrap = document.createElement("div");
+    const head = treeRow(expanded ? "▾" : "▸", setName);
     head.onclick = async () => {
-      if (treeExpanded.has(key)) {
-        treeExpanded.delete(key);
-        renderTree(data);
+      if (treeExpanded.has(sExpKey)) {
+        treeExpanded.delete(sExpKey);
+        renderTree(treeCurrent.sets);
         return;
       }
-      treeExpanded.add(key);
-      renderTree(data);
-      if (!treeChildrenCache.has(key)) {
+      treeExpanded.add(sExpKey);
+      renderTree(treeCurrent.sets);
+      if (!treeChildrenCache.has(ip + "|" + setName + "|" + pathKey)) {
         try {
-          await loadTreeChildren(ip, name);
-          renderTree(data);
+          await loadTreeLevel(ip, setName, pathKey);
+          if (treeCurrent && treeCurrent.ip === ip) renderTree(treeCurrent.sets);
         } catch (err) {
-          treeExpanded.delete(key);
-          toast("加载成员失败: " + (err && err.message ? err.message : err));
-          renderTree(data);
+          treeExpanded.delete(sExpKey);
+          toast("加载变量集失败: " + (err && err.message ? err.message : err));
+          if (treeCurrent && treeCurrent.ip === ip) renderTree(treeCurrent.sets);
         }
       }
     };
-    node.appendChild(head);
+    wrap.appendChild(head);
     if (expanded) {
-      const kidsBox = document.createElement("div");
-      kidsBox.className = "tkids";
-      if (kids === null) {
-        const ld = document.createElement("div");
-        ld.className = "tmuted";
-        ld.textContent = "加载成员中…";
-        kidsBox.appendChild(ld);
-      } else if (!kids.length) {
-        const none = document.createElement("div");
-        none.className = "trow";
-        const dot = document.createElement("span");
-        dot.className = "tarrow"; dot.textContent = "·";
-        const txt = document.createElement("span");
-        txt.textContent = "（无子成员，点击选择该变量）";
-        none.appendChild(dot); none.appendChild(txt);
-        none.onclick = (e) => { e.stopPropagation(); pickTreeItem(name, ""); };
-        kidsBox.appendChild(none);
+      const kidsEl = document.createElement("div");
+      kidsEl.className = "tkids";
+      const vars = treeChildrenCache.get(ip + "|" + setName + "|" + pathKey);
+      if (vars === undefined) {
+        kidsEl.appendChild(treeMuted("加载变量中…"));
+      } else if (!vars.length) {
+        kidsEl.appendChild(treeMuted("（该变量集下没有变量）"));
       } else {
-        for (const kn of kids) {
-          if (q && !nameMatch && !kn.toLowerCase().includes(q)) continue;
-          const kr = document.createElement("div");
-          kr.className = "trow";
-          const ka = document.createElement("span");
-          ka.className = "tarrow"; ka.textContent = "·";
-          const kt = document.createElement("span");
-          kt.textContent = kn;
-          kr.appendChild(ka); kr.appendChild(kt);
-          kr.onclick = (e) => { e.stopPropagation(); pickTreeItem(name, kn); };
-          kidsBox.appendChild(kr);
-        }
+        renderTreeLevel(kidsEl, ip, setName, pathKey, vars, [], q, setMatch);
       }
-      node.appendChild(kidsBox);
+      wrap.appendChild(kidsEl);
     }
-    body.appendChild(node);
+    body.appendChild(wrap);
   }
 }
-function pickTreeItem(varName, memberName) {
+function pickTreeItem(setName, varName, memberName, info) {
   const cb = treePickCb;
+  const path = ((setName && setName !== "GVL") ? setName + "." : "") + varName +
+    (memberName ? "." + memberName : "");
+  const other = info && info.valType === "other";
   closeTreePicker();
-  if (cb) cb(varName, memberName);
-  toast(memberName ? `已选择 ${varName}.${memberName}` : `已选择 ${varName}（无子成员，请手工填写成员）`);
+  if (cb) cb(setName, varName, memberName, info || null);
+  if (other) toast(`已选择 ${path}（该变量类型不支持条件判定，按 BOOL 处理）`);
+  else toast(memberName ? `已选择 ${path}` : `已选择 ${path}（无子成员）`);
 }
 function openTreePicker(ip, onPick) {
   ip = String(ip || "").trim();
@@ -3950,11 +4036,25 @@ function openTreePicker(ip, onPick) {
   document.getElementById("treeIp").textContent = ip;
   document.getElementById("treeSearch").value = "";
   const body = document.getElementById("treeBody");
-  body.innerHTML = '<div class="tmuted">正在连接 ' + escapeHtml(ip) + ' 搜索 GVL 变量…</div>';
+  body.innerHTML = '<div class="tmuted">正在连接 ' + escapeHtml(ip) + ' 搜索变量集…</div>';
   document.getElementById("treeOverlay").classList.remove("hidden");
   loadTreeTop(ip)
-    .then(data => {
-      if (treeCurrent && treeCurrent.ip === ip) { treeCurrent.data = data; renderTree(data); }
+    .then(sets => {
+      if (!(treeCurrent && treeCurrent.ip === ip)) return;
+      treeCurrent.sets = sets;
+      // 默认展开 GVL（保持直接看到 GVL 变量的手感），其他变量集折叠显示
+      const gvl = sets.find(s => s.toLowerCase() === "gvl");
+      if (gvl) treeExpanded.add("n:" + ip + "|" + gvl + "|");
+      renderTree(sets);
+      if (gvl) {
+        loadTreeLevel(ip, gvl, "")
+          .then(() => { if (treeCurrent && treeCurrent.ip === ip) renderTree(sets); })
+          .catch(err => {
+            treeExpanded.delete("n:" + ip + "|" + gvl + "|");
+            toast("加载 GVL 变量失败: " + (err && err.message ? err.message : err));
+            if (treeCurrent && treeCurrent.ip === ip) renderTree(sets);
+          });
+      }
     })
     .catch(err => {
       body.innerHTML = '<div class="tmuted">加载失败: ' +
@@ -3963,13 +4063,34 @@ function openTreePicker(ip, onPick) {
 }
 document.getElementById("treeCancel").onclick = closeTreePicker;
 document.getElementById("treeSearch").addEventListener("input", () => {
-  if (treeCurrent && treeCurrent.data) renderTree(treeCurrent.data);
+  if (treeCurrent && treeCurrent.sets) renderTree(treeCurrent.sets);
 });
+/* 运行时长信号判定编辑器（绑定 wcfg.runtime：cond / invert） */
+function renderRtCond() {
+  const host = document.getElementById("rtCond");
+  if (!host) return;
+  host.innerHTML = "";
+  if (!wcfg) return;
+  if (!wcfg.runtime) wcfg.runtime = { id: "runtime", station: "", ip: "", var: "", member: "" };
+  host.appendChild(makeCondEditor(wcfg.runtime));
+}
 document.getElementById("rtPickBtn").onclick = () => {
   const ip = document.getElementById("rtIp").value.trim();
-  openTreePicker(ip, (v, m) => {
-    document.getElementById("rtVar").value = v;
-    if (m) document.getElementById("rtMember").value = m;
+  openTreePicker(ip, (setName, v, m, info) => {
+    const el = document.getElementById("rtVar");
+    el.value = v;
+    document.getElementById("rtMember").value = m || "";
+    rtVarSet = (setName && setName !== "GVL") ? setName : "";
+    el.title = rtVarSet ? "变量集: " + rtVarSet + "（点 ⋯ 重选）" : "点 ⋯ 从变量树选择";
+    if (wcfg) {
+      if (!wcfg.runtime) wcfg.runtime = { id: "runtime", station: "", ip: "", var: "", member: "" };
+      wcfg.runtime.var = v;
+      wcfg.runtime.member = m || "";
+      if (rtVarSet) wcfg.runtime.varSet = rtVarSet;
+      else delete wcfg.runtime.varSet;
+      applyCondFromInfo(wcfg.runtime, info);
+    }
+    renderRtCond();
   });
 };
 /* ---------------- 配置弹窗 ---------------- */
@@ -3982,11 +4103,15 @@ function openSettings() {
   document.getElementById("cfgRetention").value = wcfg.logging.retentionDays ?? 2;
   document.getElementById("cfgDebounce").value = wcfg.logging.debounceMs ?? 20;
   document.getElementById("cfgMinCycle").value = (wcfg.stats && typeof wcfg.stats.minCycleSec === "number") ? wcfg.stats.minCycleSec : 2;
-  const rt = wcfg.runtime || {};
+  if (!wcfg.runtime) wcfg.runtime = { id: "runtime", station: "", ip: "", var: "", member: "" };
+  const rt = wcfg.runtime;
   document.getElementById("rtStation").value = rt.station || "";
   document.getElementById("rtIp").value = rt.ip || "";
   document.getElementById("rtVar").value = rt.var || "";
   document.getElementById("rtMember").value = rt.member || "";
+  rtVarSet = (rt.varSet && rt.varSet !== "GVL") ? rt.varSet : "";
+  document.getElementById("rtVar").title = rtVarSet ? "变量集: " + rtVarSet + "（点 ⋯ 重选）" : "点 ⋯ 从变量树选择";
+  renderRtCond();
   const lineW = wcfg.line || {};
   document.getElementById("cfgIdealCycle").value = (Number(lineW.idealCycleSec) > 0) ? lineW.idealCycleSec : 360;
   document.getElementById("cfgYield").value = (typeof lineW.yieldPct === "number") ? lineW.yieldPct : 100;
@@ -4034,6 +4159,114 @@ function makeEnableBtn(ch, onToggle) {
     : "当前已启用，点击禁用（保存后生效；后台仍记录日志，前端不显示波形、不参与统计）";
   btn.onclick = () => { ch.disabled = !disabled; onToggle(); };
   return btn;
+}
+
+/* 通道 BOOL 极性：ON = 变量为 ON(1) 时逻辑 TRUE（默认）；OFF = 变量为 OFF(0) 时逻辑 TRUE（取反） */
+function makePolaritySel(ch) {
+  const sel = document.createElement("select");
+  sel.title = "ON = 变量为 ON(1) 时逻辑 TRUE（默认）；OFF = 变量为 OFF(0) 时逻辑 TRUE（取反）";
+  for (const [val, txt] of [["on", "ON"], ["off", "OFF"]]) {
+    const o = document.createElement("option");
+    o.value = val; o.textContent = txt;
+    if ((ch.invert ? "off" : "on") === val) o.selected = true;
+    sel.appendChild(o);
+  }
+  sel.onchange = () => {
+    if (sel.value === "off") ch.invert = true;
+    else delete ch.invert;
+  };
+  return sel;
+}
+
+/* 判定条件：cond: {op, value}（op ∈ eq/ne/gt/ge/lt/le；value 为字符串时只 = / ≠）
+   条件成立 → 逻辑 TRUE；无 cond 时按 BOOL ON/OFF（invert）。cond 与 invert 互斥。 */
+const COND_OPS_NUM = [["eq", "="], ["ne", "≠"], ["gt", ">"], ["ge", "≥"], ["lt", "<"], ["le", "≤"]];
+const COND_OPS_STR = [["eq", "="], ["ne", "≠"]];
+
+function condError(ch) {
+  const c = ch && ch.cond;
+  if (!c || typeof c !== "object") return "";
+  if (typeof c.value === "string") {
+    return (c.op === "eq" || c.op === "ne") ? "" : "字符串变量只支持 = / ≠";
+  }
+  if (typeof c.value !== "number" || !isFinite(c.value)) return "判定值需为数字";
+  if (!COND_OPS_NUM.some(([op]) => op === c.op)) return "比较运算符无效";
+  return "";
+}
+
+function copyCond(o, ch) {
+  if (ch.cond && typeof ch.cond === "object") {
+    o.cond = { op: ch.cond.op, value: ch.cond.value };
+  } else if (ch.invert) {
+    o.invert = true;
+  }
+}
+
+function makeCondEditor(obj) {
+  // obj：通道或 runtime 对象（直接读写 obj.cond / obj.invert）
+  if (obj.cond && typeof obj.cond === "object") {
+    const cond = obj.cond;
+    const isStr = typeof cond.value === "string";
+    const wrap = document.createElement("span");
+    wrap.style.display = "inline-flex";
+    wrap.style.gap = "4px";
+    wrap.style.alignItems = "center";
+    const opSel = document.createElement("select");
+    opSel.title = "比较关系（条件成立 → 逻辑 TRUE）";
+    for (const [val, txt] of (isStr ? COND_OPS_STR : COND_OPS_NUM)) {
+      const o = document.createElement("option");
+      o.value = val; o.textContent = txt;
+      if ((cond.op || "eq") === val) o.selected = true;
+      opSel.appendChild(o);
+    }
+    opSel.onchange = () => { cond.op = opSel.value; };
+    const inp = document.createElement("input");
+    inp.type = isStr ? "text" : "number";
+    inp.step = "any";
+    inp.style.width = isStr ? "80px" : "60px";
+    inp.value = (cond.value === undefined || cond.value === null) ? "" : String(cond.value);
+    inp.title = isStr ? "字符串比较值（条件成立 → 逻辑 TRUE）" : "数值（条件成立 → 逻辑 TRUE）";
+    inp.oninput = () => {
+      if (isStr) { cond.value = inp.value; }
+      else {
+        const v = parseFloat(inp.value);
+        if (isFinite(v)) cond.value = v;
+      }
+    };
+    wrap.appendChild(opSel);
+    wrap.appendChild(inp);
+    return wrap;
+  }
+  return makePolaritySel(obj);
+}
+
+/* 按变量树选中节点的类型切换判定编辑器：bool → ON/OFF；number → 默认 > 0；string → 默认 = ""；other 不支持 */
+function applyCondFromInfo(obj, info) {
+  const t = info && info.valType;
+  if (t === "number") {
+    if (!(obj.cond && typeof obj.cond === "object" && typeof obj.cond.value === "number")) {
+      obj.cond = { op: "gt", value: 0 };
+    }
+    delete obj.invert;
+  } else if (t === "string") {
+    if (!(obj.cond && typeof obj.cond === "object" && typeof obj.cond.value === "string")) {
+      obj.cond = { op: "eq", value: "" };
+    }
+    delete obj.invert;
+  } else {
+    delete obj.cond;  // BOOL（或读不到类型 / 不支持）：回到 ON/OFF 极性
+  }
+}
+
+/* 记录通道变量集（仅非 GVL 才写入配置；选回 GVL 时清除） */
+function setChVarSet(ch, setName, varInp) {
+  if (setName && setName !== "GVL") {
+    ch.varSet = setName;
+    varInp.title = "变量集: " + setName + "（点 ⋯ 重选）";
+  } else {
+    delete ch.varSet;
+    varInp.title = "点 ⋯ 从变量树选择";
+  }
 }
 
 function renderSettings() {
@@ -4103,7 +4336,7 @@ function renderSettings() {
     const tab = document.createElement("table");
     tab.className = "chtab";
     tab.innerHTML = `<tr><th style="width:22px"></th><th>显示名</th><th>GVL 变量名</th>
-      <th style="width:88px">成员</th><th style="width:32px"></th><th style="width:120px">工作/等待</th><th style="width:56px">启用</th><th style="width:40px"></th></tr>`;
+      <th style="width:88px">成员</th><th style="width:32px"></th><th style="width:120px">工作/等待</th><th style="width:132px" title="判定条件：BOOL 用 ON/OFF；数值用 = ≠ &gt; ≥ &lt; ≤ 比较；条件成立时逻辑为 TRUE">判定</th><th style="width:56px">启用</th><th style="width:40px"></th></tr>`;
     (st.channels || []).forEach((ch, chIdx) => {
       if (ch.type === "alarm" || ch.workRole === "alarm") return; // 报警在「报警配置」页管理
       const tr = document.createElement("tr");
@@ -4152,8 +4385,9 @@ function renderSettings() {
       tdLabel.appendChild(lab);
 
       const tdVar = document.createElement("td");
-      const varInp = makeInput(ch.var, "如 CyFB_st1托盘顶升气缸");
-      varInp.oninput = () => { ch.var = varInp.value; };
+      const varInp = makeInput(ch.var, "点 ⋯ 从变量树选择");
+      varInp.readOnly = true;
+      varInp.title = (ch.varSet && ch.varSet !== "GVL") ? "变量集: " + ch.varSet + "（点 ⋯ 重选）" : "点 ⋯ 从变量树选择";
       tdVar.appendChild(varInp);
 
       const tdMember = document.createElement("td");
@@ -4161,7 +4395,7 @@ function renderSettings() {
       mem.oninput = () => { ch.member = mem.value; };
       tdMember.appendChild(mem);
 
-      // 三个点按钮：按站点 IP 自动搜索 OPC UA 变量树选择 变量名 + 成员
+      // 三个点按钮：按站点 IP 自动搜索 OPC UA 变量树选择 变量名 + 成员（并读取类型切换判定条件）
       const tdPick = document.createElement("td");
       const pickBtn = document.createElement("button");
       pickBtn.className = "addbtn";
@@ -4169,11 +4403,14 @@ function renderSettings() {
       pickBtn.style.padding = "1px 7px";
       pickBtn.title = "从该站 OPC UA 变量树选择变量/成员";
       pickBtn.onclick = () => {
-        openTreePicker(st.ip, (v, m) => {
+        openTreePicker(st.ip, (setName, v, m, info) => {
           ch.var = v;
           varInp.value = v;
           ch.member = m || "";
           mem.value = m || "";
+          setChVarSet(ch, setName, varInp);
+          applyCondFromInfo(ch, info);
+          renderSettings();
         });
       };
       tdPick.appendChild(pickBtn);
@@ -4194,6 +4431,9 @@ function renderSettings() {
       };
       tdRole.appendChild(roleSel);
 
+      const tdPol = document.createElement("td");
+      tdPol.appendChild(makeCondEditor(ch));
+
       const tdEn = document.createElement("td");
       tdEn.className = "td-en";
       tdEn.appendChild(makeEnableBtn(ch, renderSettings));
@@ -4204,7 +4444,7 @@ function renderSettings() {
       del.onclick = () => { st.channels.splice(chIdx, 1); renderSettings(); };
       tdDel.appendChild(del);
 
-      tr.append(tdHandle, tdLabel, tdVar, tdMember, tdPick, tdRole, tdEn, tdDel);
+      tr.append(tdHandle, tdLabel, tdVar, tdMember, tdPick, tdRole, tdPol, tdEn, tdDel);
       tab.appendChild(tr);
     });
     card.appendChild(tab);
@@ -4248,7 +4488,7 @@ function renderAlarmSettings() {
     card.appendChild(head);
     const tab = document.createElement("table");
     tab.className = "chtab";
-    tab.innerHTML = '<tr><th>显示名</th><th>GVL 变量名</th><th style="width:32px"></th><th style="width:56px">启用</th><th style="width:40px"></th></tr>';
+    tab.innerHTML = '<tr><th>显示名</th><th>GVL 变量名</th><th style="width:32px"></th><th style="width:132px" title="判定条件：BOOL 用 ON/OFF；数值用 = ≠ &gt; ≥ &lt; ≤ 比较；条件成立时逻辑为 TRUE">判定</th><th style="width:56px">启用</th><th style="width:40px"></th></tr>';
     for (const ch of alarms) {
       const tr = document.createElement("tr");
       if (ch.disabled) tr.classList.add("row-disabled");
@@ -4257,8 +4497,9 @@ function renderAlarmSettings() {
       lab.oninput = () => { ch.label = lab.value; };
       tdLab.appendChild(lab);
       const tdVar = document.createElement("td");
-      const varInp = makeInput(ch.var || "", "如 gLv3St2_上位机通讯掉线");
-      varInp.oninput = () => { ch.var = varInp.value; };
+      const varInp = makeInput(ch.var || "", "点 ⋯ 从变量树选择");
+      varInp.readOnly = true;
+      varInp.title = (ch.varSet && ch.varSet !== "GVL") ? "变量集: " + ch.varSet + "（点 ⋯ 重选）" : "点 ⋯ 从变量树选择";
       tdVar.appendChild(varInp);
       const tdPick = document.createElement("td");
       const pickBtn = document.createElement("button");
@@ -4267,16 +4508,19 @@ function renderAlarmSettings() {
       pickBtn.style.padding = "1px 7px";
       pickBtn.title = "从该站 OPC UA 变量树选择";
       pickBtn.onclick = () => {
-        openTreePicker(st.ip, (v) => {
+        openTreePicker(st.ip, (setName, v, m, info) => {
           ch.var = v;
           varInp.value = v;
-          if (!ch.label) {
-            ch.label = v.replace(/^gLv\d+St\d+_/i, "") || v;
-            lab.value = ch.label;
-          }
+          ch.member = m || "";
+          setChVarSet(ch, setName, varInp);
+          applyCondFromInfo(ch, info);
+          if (!ch.label) ch.label = v.replace(/^gLv\d+St\d+_/i, "") || v;
+          renderAlarmSettings();
         });
       };
       tdPick.appendChild(pickBtn);
+      const tdPol = document.createElement("td");
+      tdPol.appendChild(makeCondEditor(ch));
       const tdEn = document.createElement("td");
       tdEn.className = "td-en";
       tdEn.appendChild(makeEnableBtn(ch, renderAlarmSettings));
@@ -4290,7 +4534,7 @@ function renderAlarmSettings() {
         renderAlarmSettings();
       };
       tdDel.appendChild(del);
-      tr.append(tdLab, tdVar, tdPick, tdEn, tdDel);
+      tr.append(tdLab, tdVar, tdPick, tdPol, tdEn, tdDel);
       tab.appendChild(tr);
     }
     card.appendChild(tab);
@@ -4364,6 +4608,15 @@ function collectSettings() {
     var: rtVar,
     member: rtMember,
   };
+  if (rtVarSet && rtVarSet !== "GVL") cfg.runtime.varSet = rtVarSet;
+  const rtW = wcfg.runtime || {};
+  if (rtW.cond && typeof rtW.cond === "object") {
+    const rtErr = condError(rtW);
+    if (rtErr) { msgEl.textContent = "运行时长信号判定条件: " + rtErr; return null; }
+    cfg.runtime.cond = { op: rtW.cond.op, value: rtW.cond.value };
+  } else if (rtW.invert) {
+    cfg.runtime.invert = true;
+  }
   // 整线参数（OEE）：理论节拍 / 良率 / 上班时间 / 下班时间
   const idealV = parseFloat(document.getElementById("cfgIdealCycle").value);
   if (!isFinite(idealV) || idealV <= 0) { msgEl.textContent = "理论节拍需为大于 0 的秒数"; return null; }
@@ -4396,8 +4649,14 @@ function collectSettings() {
       const varName = (ch.var || "").trim();
       const member = (ch.member || "").trim();
       const isAlarm = (ch.workRole === "alarm") || (ch.type === "alarm");
-      if (!varName || (!isAlarm && !member)) {
-        msgEl.textContent = `通道 ${ch.label || ch.id} 缺少变量名/成员`;
+      if (!varName) {
+        msgEl.textContent = `通道 ${ch.label || ch.id} 缺少变量名`;
+        return null;
+      }
+      // 成员可留空：变量本身即信号（无子成员的单 BOOL / 数值变量）
+      const cErr = condError(ch);
+      if (cErr) {
+        msgEl.textContent = `通道 ${ch.label || ch.id} 判定条件: ${cErr}`;
         return null;
       }
       const outCh = {
@@ -4409,6 +4668,8 @@ function collectSettings() {
         ctRole: ch.ctRole || "",
         workRole: ch.workRole || "",
       };
+      if (ch.varSet && ch.varSet !== "GVL") outCh.varSet = ch.varSet;
+      copyCond(outCh, ch);
       if (ch.disabled) outCh.disabled = true;
       outSt.channels.push(outCh);
     }
@@ -4484,7 +4745,7 @@ document.getElementById("btnAllOff").onclick = () => {
 
 /* ---------------- 主题切换（暗 / 亮 / 填充 三态循环） ---------------- */
 function applyTheme(name) {
-  S.theme = (name === "light" || name === "fill") ? name : "dark";
+  S.theme = (name === "dark" || name === "fill") ? name : "light";
   // 亮色线条主题与填充主题（白底）都使用浅色 UI 变量
   document.body.classList.toggle("light", S.theme === "light" || S.theme === "fill");
   P = PALETTES[S.theme] || PALETTES.dark;
@@ -4507,8 +4768,8 @@ document.getElementById("btnTheme").onclick = () => {
 
 /* ---------------- 启动 ---------------- */
 function init() {
-  let savedTheme = "dark";
-  try { savedTheme = localStorage.getItem("ctwave.theme") || "dark"; } catch (err) { /* ignore */ }
+  let savedTheme = "light";
+  try { savedTheme = localStorage.getItem("ctwave.theme") || "light"; } catch (err) { /* ignore */ }
   applyTheme(savedTheme);
   const isHttp = location.protocol === "http:" || location.protocol === "https:";
   if (!isHttp) {

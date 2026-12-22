@@ -112,7 +112,8 @@ def open_app_window(url: str):
 
 def station_specs(cfg: dict) -> list:
     """需要采集的“站”列表：普通站点 + runtime（运行时长统计信号）伪站。
-    runtime 是顶层独立配置（不与站点通道混放）：{id, station, ip, var, member}"""
+    runtime 是顶层独立配置（不与站点通道混放）：{id, station, ip, var, member,
+    varSet?, invert?}"""
     specs = list(cfg.get("stations", []))
     rt = cfg.get("runtime")
     if isinstance(rt, dict) and rt.get("ip") and rt.get("var") and rt.get("member"):
@@ -122,8 +123,11 @@ def station_specs(cfg: dict) -> list:
             "channels": [{
                 "id": rt.get("id") or "runtime",
                 "var": rt.get("var"),
+                "varSet": rt.get("varSet") or "",
                 "member": rt.get("member"),
                 "type": "worktime",
+                "invert": bool(rt.get("invert")),
+                "cond": rt.get("cond") if isinstance(rt.get("cond"), dict) else None,
             }],
         })
     return specs
@@ -144,6 +148,251 @@ async def bname(node) -> str:
         return repair((await node.read_browse_name()).Name)
     except Exception:
         return ""
+
+
+COND_OPS = ("eq", "ne", "gt", "ge", "lt", "le")
+COND_OPS_STR = ("eq", "ne")
+OP_LABELS = {"eq": "=", "ne": "≠", "gt": ">", "ge": "≥", "lt": "<", "le": "≤"}
+BUILTIN_DTYPE = {
+    1: "Boolean", 2: "SByte", 3: "Byte", 4: "Int16", 5: "UInt16", 6: "Int32", 7: "UInt32",
+    8: "Int64", 9: "UInt64", 10: "Float", 11: "Double", 12: "String", 13: "DateTime",
+    14: "Guid", 15: "ByteString", 16: "XmlElement", 17: "NodeId", 18: "ExpandedNodeId",
+    19: "StatusCode", 20: "QualifiedName", 21: "LocalizedText", 22: "ExtensionObject",
+    23: "DataValue", 24: "Variant", 25: "DiagnosticInfo",
+}
+
+
+def check_cond(cond) -> str:
+    """校验判定条件 cond {op, value}；合法返回 ""，否则返回错误信息。"""
+    if not isinstance(cond, dict):
+        return "cond 必须是对象"
+    op = str(cond.get("op") or "").lower()
+    v = cond.get("value")
+    if isinstance(v, str):
+        if op not in COND_OPS_STR:
+            return "字符串变量只支持 = / ≠"
+    else:
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return "cond.value 需为数字或字符串"
+        if op not in COND_OPS:
+            return f"不支持的比较运算符: {op}"
+    return ""
+
+
+def norm_cond(ch) -> list | None:
+    """判定条件规范化（用于订阅签名比较 / 传参）：无 cond 返回 None。"""
+    c = ch.get("cond") if isinstance(ch, dict) else None
+    if not isinstance(c, dict):
+        return None
+    return [str(c.get("op") or "eq").lower(), c.get("value")]
+
+
+def to_logical(ch: dict, raw) -> int:
+    """原始值 → 逻辑电平。
+    - 有 cond {op, value}：按比较条件求值（字符串 =/≠；数值 =/≠/>/≥/</≤），成立→1；
+    - 否则按 BOOL 极性：invert=True 时取反（变量 OFF 时逻辑 TRUE）。"""
+    cond = ch.get("cond")
+    if isinstance(cond, dict):
+        op = str(cond.get("op") or "eq").lower()
+        target = cond.get("value")
+        if isinstance(target, str) or isinstance(raw, str):
+            a = "" if raw is None else str(raw)
+            b = "" if target is None else str(target)
+            if op == "ne":
+                return 0 if a == b else 1
+            return 1 if a == b else 0
+        try:
+            a = float(raw)
+            b = float(target)
+        except (TypeError, ValueError):
+            return 0
+        if op == "eq":
+            ok = a == b
+        elif op == "ne":
+            ok = a != b
+        elif op == "gt":
+            ok = a > b
+        elif op == "ge":
+            ok = a >= b
+        elif op == "lt":
+            ok = a < b
+        elif op == "le":
+            ok = a <= b
+        else:
+            ok = False
+        return 1 if ok else 0
+    v = 1 if raw else 0
+    return (1 - v) if ch.get("invert") else v
+
+
+async def find_plc_name(client):
+    """DeviceSet 下第一个设备名（各站不同）。"""
+    for ch_node in await client.get_node("i=85").get_children():
+        if await bname(ch_node) == "DeviceSet":
+            for p in await ch_node.get_children():
+                return await bname(p)
+    return None
+
+
+def node_ident(node) -> str:
+    """NodeId 字符串标识符部分（如 |var|PLC.Application.GVL.xxx）。"""
+    try:
+        s = node.nodeid.to_string()
+    except Exception:
+        return ""
+    i = s.find(";s=")
+    return s[i + 3:] if i >= 0 else ""
+
+
+def is_var_node(node) -> bool:
+    """只保留 |var| 变量节点（排除 |vprop| 的 Dimensions 等属性噪声节点）。"""
+    return node_ident(node).startswith("|var|")
+
+
+def array_suffix(node, raw_name: str) -> str:
+    """数组元素 NodeId 尾部下标：...HMI_BTN[0] → "[0]"；非数组返回 ""。"""
+    ident = node_ident(node)
+    tail = ident.rsplit(".", 1)[-1]
+    if raw_name and tail.startswith(raw_name):
+        suf = tail[len(raw_name):]
+        if re.fullmatch(r"(\[\d+(,\d+)*\])+", suf):
+            return suf
+    return ""
+
+
+async def node_entry(node):
+    """(显示名, 节点)；非 |var| 节点返回 None。显示名 = 浏览名 + 数组下标（如 HMI_BTN[0]）。"""
+    try:
+        raw = (await node.read_browse_name()).Name
+    except Exception:
+        return None
+    if not raw or not is_var_node(node):
+        return None
+    name = repair(raw)
+    if not name:
+        return None
+    return name + array_suffix(node, raw), node
+
+
+async def child_nodes(node) -> dict:
+    """{显示名: 子节点}（只含 |var| 节点；数组元素用显示名 HMI_BTN[0] 区分同名兄弟）。"""
+    m = {}
+    for k in await node.get_children():
+        ent = await node_entry(k)
+        if ent:
+            m[ent[0]] = ent[1]
+    return m
+
+
+async def list_children(node) -> dict:
+    """变量树一层子节点：{"children": [显示名...], "nodes": [{name, hasKids}...]}（只含 |var| 节点）。"""
+    children, nodes = [], []
+    for k in await node.get_children():
+        ent = await node_entry(k)
+        if not ent:
+            continue
+        nm, nd = ent
+        children.append(nm)
+        nodes.append({"name": nm, "hasKids": bool(await child_nodes(nd))})
+    return {"children": children, "nodes": nodes}
+
+
+async def resolve_set_node(client, plc: str, set_name: str):
+    """按名字取 GlobalVars 下某 GVL（变量集）节点；GVL 可回退直接构造（ASCII 名）。"""
+    sets = await browse_sets(client, plc)
+    node = sets.get(set_name)
+    if node is None and set_name == "GVL":
+        node = client.get_node(f"ns=4;s=|var|{plc}.Application.GVL")
+    return node
+
+
+async def walk_children_by_index(node, path):
+    """按过滤后的 |var| 子节点序号逐级下钻；返回 (节点, 路径显示名列表)；越界抛 ValueError。"""
+    names = []
+    for i, step in enumerate(path):
+        items = []
+        for k in await node.get_children():
+            ent = await node_entry(k)
+            if ent:
+                items.append(ent)
+        if not isinstance(step, int) or step < 0 or step >= len(items):
+            raise ValueError(f"节点不存在: {path[:i + 1]}")
+        nm, node = items[step]
+        names.append(nm)
+    return node, names
+
+
+async def read_val_type(client, node) -> tuple:
+    """读节点当前值并分类：返回 (valType, value, dtype)。valType ∈ bool/number/string/other。"""
+    val = None
+    try:
+        dv = await node.read_data_value(raise_on_bad_status=False)
+        if dv.Value is not None and dv.StatusCode.value == 0:
+            val = dv.Value.Value
+    except Exception:
+        val = None
+    if isinstance(val, bool):
+        vtype = "bool"
+    elif isinstance(val, (int, float)):
+        vtype = "number"
+    elif isinstance(val, str):
+        vtype = "string"
+        if len(val) > 80:
+            val = val[:80]
+    else:
+        vtype = "other"
+        val = None
+    dtype = ""
+    try:
+        dt = await node.read_data_type()
+        if getattr(dt, "NamespaceIndex", None) == 0 and getattr(dt, "Identifier", None) in BUILTIN_DTYPE:
+            dtype = BUILTIN_DTYPE[dt.Identifier]
+        else:
+            tnode = client.get_node(dt)
+            dtype = await bname(tnode)
+    except Exception:
+        pass
+    return vtype, val, dtype
+
+
+async def resolve_member(varnode, member: str):
+    """按点分路径逐级找成员（如 Station.mode.Auto、HMI_BTN[0]）；找不到返回 None。"""
+    node = varnode
+    for seg in [x for x in member.split(".") if x]:
+        kids = await child_nodes(node)
+        node = kids.get(seg)
+        if node is None:
+            return None
+    return node
+
+
+async def find_global_vars(client, plc: str):
+    """|var|{plc}.Application 下的 GlobalVars 节点（各 GVL 的容器）；找不到返回 None。"""
+    try:
+        app_node = client.get_node(f"ns=4;s=|var|{plc}.Application")
+        for sn in await app_node.get_children():
+            if await bname(sn) == "GlobalVars":
+                return sn
+    except Exception:
+        pass
+    return None
+
+
+async def browse_sets(client, plc: str) -> dict:
+    """变量集 = Application.GlobalVars 下的 GVL 节点（|var| 子节点）：{GVL名: 节点}。
+    GlobalVars 不可浏览/为空返回 {}（调用方决定是否回退 GVL 老路径）。"""
+    sets = {}
+    gv = await find_global_vars(client, plc)
+    if gv is None:
+        return sets
+    try:
+        for sn in await gv.get_children():
+            ent = await node_entry(sn)
+            if ent:
+                sets[ent[0]] = ent[1]
+    except Exception:
+        pass
+    return sets
 
 
 def now_ms() -> int:
@@ -385,11 +634,13 @@ class Recorder:
 # OPC UA 采集
 # ----------------------------------------------------------------------------
 class SubHandler:
-    """单站订阅回调：node_map 必须是该站自己的 {nodeid_key: channel_id}。
+    """单站订阅回调：node_map 必须是该站自己的 {nodeid_key: (channel_id, 判定配置)}。
 
     注意：不同 PLC 的 NodeId 字符串可能完全相同（PLC 名都是 Inovance-ARM-Linux、
     GVL 变量同名，如多站的 CyFB_st1托盘顶升气缸），不能共用一个全局映射表，
     否则后注册的站会覆盖先注册的站，通知被路由到错误站点（2026-12-15 大坑）。
+    判定配置 = 通道配置字典（含 invert / cond），入队前经 to_logical 换算为逻辑 0/1
+    （兼容旧写法：直接传 bool 表示 invert）。
     """
     def __init__(self, node_map: dict, queue: asyncio.Queue):
         self.node_map = node_map
@@ -398,9 +649,12 @@ class SubHandler:
     def datachange_notification(self, node, val, data_value):
         try:
             key = repair(node.nodeid.to_string())
-            ch = self.node_map.get(key)
-            if ch:
-                self.queue.put_nowait((ch, 1 if val else 0))
+            ent = self.node_map.get(key)
+            if ent:
+                ch, cfg = ent
+                if not isinstance(cfg, dict):
+                    cfg = {"invert": bool(cfg)}
+                self.queue.put_nowait((ch, to_logical(cfg, val)))
         except Exception:
             pass
 
@@ -480,44 +734,47 @@ class OpcCollector:
 
         async with Client(url, timeout=10) as client:
             # 1) 动态取 PLC 名（各站不同）
-            plc = None
-            for ch_node in await client.get_node("i=85").get_children():
-                if await bname(ch_node) == "DeviceSet":
-                    for p in await ch_node.get_children():
-                        plc = await bname(p)
-                        break
+            plc = await find_plc_name(client)
             if not plc:
                 raise RuntimeError("未找到 DeviceSet/PLC 名")
 
-            # 2) 浏览 GVL，按名字解析节点（中文 NodeId 是 GBK 字节，不能手拼）
-            gvl = client.get_node(f"ns=4;s=|var|{plc}.Application.GVL")
-            gvl_map = {}
-            for ch_node in await gvl.get_children():
-                gvl_map[await bname(ch_node)] = ch_node
-            if not gvl_map:
-                raise RuntimeError(f"GVL 子节点为空 (plc={plc})")
+            # 2) 浏览 Application 下的变量集（默认 GVL），按名字逐级解析节点
+            #    （中文 NodeId 是 GBK 字节，不能手拼 NodeId：只能浏览节点再按名字匹配）
+            set_nodes = await browse_sets(client, plc)
+            if not set_nodes:
+                # 兜底：Application 不可浏览时沿用 GVL 老路径（ASCII 名，可安全构造）
+                set_nodes = {"GVL": client.get_node(f"ns=4;s=|var|{plc}.Application.GVL")}
+            set_var_maps = {}  # 变量集名 → {变量名: node}（按需加载）
 
             resolved = []  # (channel_cfg, node)
-            local_map: dict[str, str] = {}  # 本站专属 nodeid_key → channel_id（不能跨站共用）
+            local_map: dict[str, tuple] = {}  # 本站专属 nodeid_key → (channel_id, channel_cfg)（不能跨站共用）
             for c in channels:
-                varnode = gvl_map.get(c["var"])
+                set_name = (c.get("varSet") or "GVL").strip() or "GVL"
+                if set_name not in set_var_maps:
+                    snode = set_nodes.get(set_name)
+                    if snode is None and set_name == "GVL":
+                        snode = client.get_node(f"ns=4;s=|var|{plc}.Application.GVL")
+                    set_var_maps[set_name] = (await child_nodes(snode)) if snode is not None else None
+                varmap = set_var_maps[set_name]
+                if varmap is None:
+                    log(f"[{name}] 找不到变量集: {set_name}")
+                    continue
+                varnode = varmap.get(c["var"])
                 if varnode is None:
-                    log(f"[{name}] 找不到变量: {c['var']}")
+                    log(f"[{name}] 找不到变量: {set_name}.{c['var']}")
                     continue
                 member = (c.get("member") or "").strip()
                 if not member:
                     # 独立布尔变量（如报警 gLv*St*_xxx）：变量节点本身就是信号
                     node = varnode
                 else:
-                    kids = {}
-                    for k in await varnode.get_children():
-                        kids[await bname(k)] = k
-                    node = kids.get(member)
+                    # 成员支持点分路径（如 Station.mode.Auto、HMI_BTN[0]），逐级解析
+                    node = await resolve_member(varnode, member)
                     if node is None:
-                        log(f"[{name}] {c['var']} 找不到成员: {member}")
+                        log(f"[{name}] {set_name}.{c['var']} 找不到成员: {member}")
                         continue
                 key = repair(node.nodeid.to_string())
-                local_map[key] = c["id"]
+                local_map[key] = (c["id"], c)
                 resolved.append((c, node))
 
             if not resolved:
@@ -529,7 +786,7 @@ class OpcCollector:
                     dv = await node.read_data_value(raise_on_bad_status=False)
                     val = dv.Value.Value if dv.Value is not None else None
                     if val is not None:
-                        self.recorder.set_initial(c["id"], 1 if val else 0)
+                        self.recorder.set_initial(c["id"], to_logical(c, val))
                 except Exception as e:
                     log(f"[{name}] 读取基线失败 {c['id']}: {str(e)[:80]}")
             self.recorder.log.write_baseline_snapshot()
@@ -548,13 +805,13 @@ class OpcCollector:
                 vals = await asyncio.gather(*[self._read_val(node) for _, node in resolved])
                 for (c, _), val in zip(resolved, vals):
                     if val is not None:
-                        self.recorder.set_initial(c["id"], 1 if val else 0)
+                        self.recorder.set_initial(c["id"], to_logical(c, val))
 
     @staticmethod
     async def _read_val(node):
         dv = await node.read_data_value(raise_on_bad_status=False)
         if dv.Value is not None and dv.Value.Value is not None and dv.StatusCode.value == 0:
-            return bool(dv.Value.Value)
+            return dv.Value.Value  # 原始值（BOOL/数值/字符串原样返回，交给 to_logical 判定）
         return None
 
 
@@ -755,77 +1012,151 @@ class App:
         log(f"导出报表: {filename} ({len(data)} bytes)")
         return web.Response(body=data, headers=headers)
 
-    # ---- 变量树浏览（配置弹窗 ⋯ 按钮用，按 IP 自动搜索 GVL 变量/成员；分两级懒加载） ----
+    # ---- 变量树浏览（配置弹窗 ⋯ 按钮用；Application.GlobalVars 下的 GVL 变量集 → 变量 → 任意层成员，按子节点序号递归懒加载） ----
     async def _browse_top(self, ip: str) -> dict:
         if Client is None:
             return {"ok": False, "error": "asyncua 未安装"}
         port = int(self.cfg.get("opcua", {}).get("port", 4840))
         url = f"opc.tcp://{ip}:{port}"
         async with Client(url, timeout=8) as c:
-            plc = None
-            for ch_node in await c.get_node("i=85").get_children():
-                if await bname(ch_node) == "DeviceSet":
-                    for p in await ch_node.get_children():
-                        plc = await bname(p)
-                        break
+            plc = await find_plc_name(c)
             if not plc:
                 return {"ok": False, "error": "未找到 PLC 名（DeviceSet）"}
-            gvl = c.get_node(f"ns=4;s=|var|{plc}.Application.GVL")
-            names = []
-            for ch_node in await gvl.get_children():
-                name = await bname(ch_node)
-                if name:
-                    names.append(name)
-            return {"ok": True, "plc": plc, "items": names}
+            sets = await browse_sets(c, plc)
+            if not sets:
+                # 兜底：GlobalVars 不可浏览时仍提供 GVL 入口（老行为）
+                return {"ok": True, "plc": plc, "items": ["GVL"]}
+            return {"ok": True, "plc": plc, "items": list(sets.keys())}
 
-    async def _browse_var_children(self, ip: str, var_name: str) -> dict:
+    async def _browse_set_node(self, c, plc: str, set_name: str):
+        """按名字取 GlobalVars 下某 GVL（变量集）节点；GVL 可回退直接构造（ASCII 名）。"""
+        return await resolve_set_node(c, plc, set_name)
+
+    async def _browse_set_vars(self, ip: str, set_name: str) -> dict:
         if Client is None:
             return {"ok": False, "error": "asyncua 未安装"}
         port = int(self.cfg.get("opcua", {}).get("port", 4840))
         url = f"opc.tcp://{ip}:{port}"
         async with Client(url, timeout=8) as c:
-            plc = None
-            for ch_node in await c.get_node("i=85").get_children():
-                if await bname(ch_node) == "DeviceSet":
-                    for p in await ch_node.get_children():
-                        plc = await bname(p)
-                        break
+            plc = await find_plc_name(c)
             if not plc:
                 return {"ok": False, "error": "未找到 PLC 名（DeviceSet）"}
-            gvl = c.get_node(f"ns=4;s=|var|{plc}.Application.GVL")
-            target = None
-            for ch_node in await gvl.get_children():
-                if await bname(ch_node) == var_name:
-                    target = ch_node
-                    break
-            if target is None:
-                return {"ok": False, "error": f"找不到变量: {var_name}"}
-            kids = []
-            for k in await target.get_children():
-                kn = await bname(k)
-                if kn:
-                    kids.append(kn)
-            return {"ok": True, "children": kids}
+            snode = await self._browse_set_node(c, plc, set_name)
+            if snode is None:
+                return {"ok": False, "error": f"找不到变量集: {set_name}"}
+            out = await list_children(snode)
+            out["ok"] = True
+            return out
+
+    async def _browse_var_children(self, ip: str, var_name: str, set_name: str = "GVL") -> dict:
+        """旧调用兼容（无 set 时默认 GVL）：按变量名取一层子节点。"""
+        return await self._browse_children(ip, set_name, [var_name])
+
+    async def _browse_children(self, ip: str, set_name: str, path: list) -> dict:
+        """path = 从变量集节点起逐级子节点序号（如 [3] 变量、[3, 0, 2] 变量→成员→成员）。
+        path 某一项是字符串时按显示名匹配（旧 ?var= 兼容）；整数按过滤后子节点序号取。"""
+        if Client is None:
+            return {"ok": False, "error": "asyncua 未安装"}
+        port = int(self.cfg.get("opcua", {}).get("port", 4840))
+        url = f"opc.tcp://{ip}:{port}"
+        async with Client(url, timeout=8) as c:
+            plc = await find_plc_name(c)
+            if not plc:
+                return {"ok": False, "error": "未找到 PLC 名（DeviceSet）"}
+            snode = await self._browse_set_node(c, plc, set_name)
+            if snode is None:
+                return {"ok": False, "error": f"找不到变量集: {set_name}"}
+            node = snode
+            for i, step in enumerate(path):
+                if isinstance(step, int):
+                    try:
+                        node, _ = await walk_children_by_index(node, [step])
+                    except ValueError:
+                        return {"ok": False, "error": f"节点不存在: {path[:i + 1]}"}
+                else:
+                    kids = await child_nodes(node)
+                    node = kids.get(step)
+                    if node is None:
+                        return {"ok": False, "error": (f"找不到变量: {step}" if i == 0 else f"找不到成员: {step}")}
+            out = await list_children(node)
+            out["ok"] = True
+            return out
+
+    async def _browse_node_info(self, ip: str, set_name: str, path: list) -> dict:
+        """选中变量时才读：返回该节点的类型/当前值/dtype（判定条件编辑器用）。"""
+        if Client is None:
+            return {"ok": False, "error": "asyncua 未安装"}
+        port = int(self.cfg.get("opcua", {}).get("port", 4840))
+        url = f"opc.tcp://{ip}:{port}"
+        async with Client(url, timeout=8) as c:
+            plc = await find_plc_name(c)
+            if not plc:
+                return {"ok": False, "error": "未找到 PLC 名（DeviceSet）"}
+            snode = await self._browse_set_node(c, plc, set_name)
+            if snode is None:
+                return {"ok": False, "error": f"找不到变量集: {set_name}"}
+            try:
+                node, names = await walk_children_by_index(snode, path)
+            except ValueError as e:
+                return {"ok": False, "error": str(e)}
+            vtype, val, dtype = await read_val_type(c, node)
+            return {"ok": True, "name": names[-1] if names else "", "valType": vtype,
+                    "value": val, "dtype": dtype}
 
     async def browse_station(self, request):
         ip = (request.query.get("ip") or "").strip()
         var = (request.query.get("var") or "").strip()
+        set_name = (request.query.get("set") or "").strip()
+        path_s = (request.query.get("path") or "").strip()
+        node_info = (request.query.get("node") or "") == "1"
         if not ip:
             return web.json_response({"ok": False, "error": "缺少 ip"})
-        key = ip if not var else f"{ip}|{var}"
+        path = None
+        if path_s:
+            try:
+                path = [int(x) for x in path_s.split(".") if x != ""]
+            except ValueError:
+                return web.json_response({"ok": False, "error": "path 参数错误"})
+        if node_info:
+            if path is None:
+                return web.json_response({"ok": False, "error": "缺少 path"})
+            set_name = set_name or "GVL"
+            key = f"{ip}|{set_name}|p:{path_s}|n"
+        elif var:
+            set_name = set_name or "GVL"
+            key = f"{ip}|{set_name}|{var}"
+        elif path is not None:
+            set_name = set_name or "GVL"
+            key = f"{ip}|{set_name}|p:{path_s}"
+        elif set_name:
+            key = f"{ip}|{set_name}"
+        else:
+            key = ip
         now = time.time()
         cached = self.browse_cache.get(key)
         if cached and now - cached[0] < 600:
             payload = cached[1]
         else:
             try:
-                coro = self._browse_var_children(ip, var) if var else self._browse_top(ip)
+                if node_info:
+                    coro = self._browse_node_info(ip, set_name, path)
+                elif var:
+                    coro = self._browse_children(ip, set_name, [var])
+                elif path is not None:
+                    coro = self._browse_children(ip, set_name, path)
+                elif set_name:
+                    coro = self._browse_set_vars(ip, set_name)
+                else:
+                    coro = self._browse_top(ip)
                 payload = await asyncio.wait_for(coro, timeout=40)
             except Exception as e:
                 payload = {"ok": False, "error": f"{type(e).__name__}: {str(e)[:120]}"}
             if payload.get("ok"):
                 self.browse_cache[key] = (now, payload)
-                log(f"变量树浏览成功: {key} 数量={len(payload.get('items', payload.get('children', [])))}")
+                if node_info:
+                    log(f"变量树节点信息: {key} 类型={payload.get('valType')}")
+                else:
+                    log(f"变量树浏览成功: {key} 数量={len(payload.get('items', payload.get('children', [])))}")
             else:
                 log(f"变量树浏览失败: {key} {payload.get('error')}")
         return web.Response(
@@ -923,13 +1254,16 @@ class App:
 
     @staticmethod
     def _sub_sig(cfg: dict) -> str:
-        """订阅相关配置签名（只改显示名等不触发重连）。"""
+        """订阅相关配置签名（只改显示名等不触发重连）。
+        含 invert / cond / varSet：改判定条件、极性或变量集需要重连并重读基线。"""
         return json.dumps({
             "opcua": cfg.get("opcua", {}),
             "runtime": cfg.get("runtime") or {},
             "stations": [
                 (s.get("name"), s.get("ip"),
-                 [(c.get("id"), c.get("var"), c.get("member")) for c in s.get("channels", [])])
+                 [(c.get("id"), c.get("var"), c.get("varSet") or "GVL", c.get("member"),
+                   bool(c.get("invert")), norm_cond(c))
+                  for c in s.get("channels", [])])
                 for s in cfg.get("stations", [])
             ],
         }, sort_keys=True, ensure_ascii=False)
@@ -1078,8 +1412,11 @@ class App:
                 for ch in st.get("channels", []):
                     if not ch.get("id") or not ch.get("var"):
                         raise ValueError("通道缺少 id/var")
-                    if not ch.get("member") and ch.get("workRole") != "alarm":
-                        raise ValueError("通道缺少成员")
+                    # 成员可留空：变量本身即信号（无子成员的单 BOOL / 数值变量）
+                    if ch.get("cond") is not None:
+                        err = check_cond(ch.get("cond"))
+                        if err:
+                            raise ValueError(f"通道 {ch.get('id')} 判定条件无效: {err}")
                     if ch["id"] in seen_ch:
                         raise ValueError(f"通道 id 重复: {ch['id']}")
                     seen_ch.add(ch["id"])
@@ -1087,6 +1424,10 @@ class App:
             if rt is not None:
                 if not isinstance(rt, dict) or not rt.get("ip") or not rt.get("var") or not rt.get("member"):
                     raise ValueError("运行时长信号配置缺少 ip/var/member")
+                if rt.get("cond") is not None:
+                    err = check_cond(rt.get("cond"))
+                    if err:
+                        raise ValueError(f"运行时长信号判定条件无效: {err}")
                 if not rt.get("id"):
                     rt["id"] = "runtime"
             line_cfg = cfg.get("line")
