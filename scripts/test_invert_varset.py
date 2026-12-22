@@ -164,7 +164,7 @@ class FakeModel:
 
 def make_client_cls(model):
     class FakeClient:
-        def __init__(self, url=None, timeout=None):
+        def __init__(self, url=None, timeout=None, **kwargs):
             self.url = url
 
         async def __aenter__(self):

@@ -12,6 +12,7 @@
 import argparse
 import asyncio
 import json
+import logging
 import os
 import re
 import shutil
@@ -34,6 +35,10 @@ try:
 except Exception:  # asyncua 未安装时给明确报错
     Client = None
 
+# asyncua 内部日志在会话断开时会每秒反复打印 Publish iteration crashed traceback 等噪声；
+# 连接/断开/重连已有本服务自己的日志（[站名] 已连接 / OPC UA 断开/异常），故静默 asyncua 内部日志
+logging.getLogger("asyncua").setLevel(logging.CRITICAL)
+
 if hasattr(sys.stdout, "reconfigure"):
     try:
         sys.stdout.reconfigure(encoding="utf-8")
@@ -41,6 +46,7 @@ if hasattr(sys.stdout, "reconfigure"):
         pass
 
 RECONCILE_SEC = 5  # 周期对账间隔（全量读当前值，兜底订阅漏通知）
+OPC_WATCHDOG_SEC = 10  # asyncua 连接健康探测周期/超时：默认 1s 对慢 PLC（如 F 站 95 通道）易误判掉线 → 放宽到 10s
 PBKDF2_ITER = 120000  # 管理员密码哈希迭代次数
 BUILTIN_ADMIN = "王瑞祥"  # 内置管理员（写死在程序里，全权限）
 ROLES = {"admin": "管理员", "engineer": "工程师", "operator": "操作员"}
@@ -396,6 +402,19 @@ async def browse_sets(client, plc: str) -> dict:
     return sets
 
 
+def client_alive(client) -> bool:
+    """asyncua Client 底层连接是否仍为已连接状态（CONNECTED）。
+    用于周期对账时发现会话被断开（如 PLC 会话数限制/网络断开）→ 抛异常触发整站重连，
+    否则连接永久失效（订阅 publish 循环反复报错、读值全失败却被吞掉）。"""
+    try:
+        st = getattr(getattr(client, "uaclient", None), "state", None)
+        if st is None:
+            return True
+        return str(getattr(st, "name", "")).upper() in ("CONNECTED", "RECONNECTING", "CONNECTING")
+    except Exception:
+        return True
+
+
 def now_ms() -> int:
     return int(time.time() * 1000)
 
@@ -418,6 +437,7 @@ class LogStore:
         self.baseline_provider = baseline_provider  # callable -> dict[ch_id, 0|1]
         self._fh = None
         self._date = None
+        self._baseline_written = False
         self.cleanup()
 
     def cleanup(self, now: datetime | None = None):
@@ -449,6 +469,7 @@ class LogStore:
         is_new = not path.exists()
         self._fh = open(path, "a", encoding="utf-8", newline="\n")
         self._date = d
+        self._baseline_written = True  # 每个按天文件只写一次 baseline（新文件写头部，已有文件不再追加）
         if is_new:
             self._fh.write(f"# CT Monitor log {datetime.now():%Y-%m-%d %H:%M:%S}\n")
             self._write_baseline_lines(baseline)
@@ -465,8 +486,10 @@ class LogStore:
             self._fh.flush()
 
     def write_baseline_snapshot(self):
-        if self._fh:
+        # 只在当前文件尚未写过 baseline 时写一次；站点重连/启动不再重复追加全量快照（防日志被 baseline 撑爆）
+        if self._fh and not self._baseline_written:
             self._write_baseline_lines()
+            self._baseline_written = True
 
     def write_event(self, ts: datetime, ch: str, val: int, baseline=None):
         """baseline: 新文件第一次写事件时，用"事件发生前"的状态写 # baseline 注释
@@ -672,6 +695,10 @@ class SubHandler:
         except Exception:
             pass
 
+    def status_change_notification(self, status):
+        """asyncua 订阅状态变化回调（缺省会被 asyncua 打日志提示；这里忽略）。"""
+        pass
+
 
 class OpcCollector:
     def __init__(self, cfg: dict, recorder: Recorder):
@@ -680,6 +707,8 @@ class OpcCollector:
         self.queue: asyncio.Queue = asyncio.Queue()
         self._tasks: list[asyncio.Task] = []
         self._consumer: asyncio.Task | None = None
+        # 站名 → 当前在线 asyncua Client（供报警自动探测复用同一会话，避免新建会话挤掉采集连接）
+        self.live_clients: dict = {}
 
     async def _broadcast_current(self, channels: list):
         """把指定通道的当前逻辑状态推给所有页面（WS 消息 current）。
@@ -718,6 +747,7 @@ class OpcCollector:
             except (asyncio.CancelledError, Exception):
                 pass
         self._tasks.clear()
+        self.live_clients.clear()
         if self._consumer:
             self._consumer.cancel()
             try:
@@ -747,10 +777,13 @@ class OpcCollector:
         while True:
             try:
                 await self._run_station(station)
+                self.live_clients.pop(name, None)
                 await asyncio.sleep(3)  # 订阅正常结束（很少见）→ 重连
             except asyncio.CancelledError:
+                self.live_clients.pop(name, None)
                 raise
             except Exception as e:
+                self.live_clients.pop(name, None)
                 log(f"[{name}] OPC UA 断开/异常: {type(e).__name__}: {str(e)[:120]}，5 秒后重连")
                 await asyncio.sleep(5)
 
@@ -764,11 +797,12 @@ class OpcCollector:
         url = f"opc.tcp://{ip}:{port}"
         channels = [c for c in station.get("channels", []) if c.get("var")]
 
-        async with Client(url, timeout=10) as client:
+        async with Client(url, timeout=10, watchdog_intervall=OPC_WATCHDOG_SEC) as client:
             # 1) 动态取 PLC 名（各站不同）
             plc = await find_plc_name(client)
             if not plc:
                 raise RuntimeError("未找到 DeviceSet/PLC 名")
+            self.live_clients[name] = client  # 已连接会话登记（报警自动探测可复用，避免新开会话挤掉采集）
 
             # 2) 浏览 Application 下的变量集（默认 GVL），按名字逐级解析节点
             #    （中文 NodeId 是 GBK 字节，不能手拼 NodeId：只能浏览节点再按名字匹配）
@@ -834,8 +868,17 @@ class OpcCollector:
 
             # 5) 保持连接 + 周期对账（每 5 秒全量读当前值，与记录状态比对：
             #    订阅若漏了通知，会在下一次对账时补发事件，确保页面状态与实际一致）
+            #    每秒顺带检查底层连接状态：会话被 PLC 断开时抛异常 → 整站重建连接（否则 publish 循环空转报错）
+            slept = 0.0
+            chunk = min(max(RECONCILE_SEC, 0.05), 1.0)
             while True:
-                await asyncio.sleep(RECONCILE_SEC)
+                await asyncio.sleep(chunk)
+                slept += chunk
+                if not client_alive(client):
+                    raise ConnectionError("OPC UA 会话已断开")
+                if slept < RECONCILE_SEC:
+                    continue
+                slept = 0.0
                 vals = await asyncio.gather(*[self._read_val(node) for _, node in resolved])
                 for (c, _), val in zip(resolved, vals):
                     if val is not None:
@@ -1200,14 +1243,14 @@ class App:
             content_type="application/json", charset="utf-8")
 
     # ---- 自动探测报警变量（报警配置页「自动探测报警」按钮用） ----
-    async def _probe_station_alarms(self, ip: str) -> dict:
+    async def _probe_station_alarms(self, ip: str, live_client=None) -> dict:
         """只读探测一个站点：所有 GVL 变量集下名字匹配 gLv{n}St{n}_ 前缀的 BOOL 变量。
-        返回 {ok, plc, alarms:[{var, varSet(GVL 为空), label, value}]}。"""
+        返回 {ok, plc, alarms:[{var, varSet(GVL 为空), label, value}]}。
+        live_client：采集服务当前已连接的该站 Client（可传则复用该会话，不新建连接、不挤掉采集）；失败时退回临时连接。"""
         if Client is None:
             return {"ok": False, "error": "asyncua 未安装", "alarms": []}
-        port = int(self.cfg.get("opcua", {}).get("port", 4840))
-        url = f"opc.tcp://{ip}:{port}"
-        async with Client(url, timeout=8) as c:
+
+        async def collect(c) -> dict:
             plc = await find_plc_name(c)
             if not plc:
                 return {"ok": False, "error": "未找到 PLC 名（DeviceSet）", "alarms": []}
@@ -1244,9 +1287,20 @@ class App:
             alarms.sort(key=lambda a: (a["varSet"], a["var"]))
             return {"ok": True, "plc": plc, "alarms": alarms}
 
+        if live_client is not None:
+            try:
+                return await collect(live_client)
+            except Exception:
+                pass  # 在线会话异常/正在重连 → 退回新建临时会话
+        port = int(self.cfg.get("opcua", {}).get("port", 4840))
+        url = f"opc.tcp://{ip}:{port}"
+        async with Client(url, timeout=8, watchdog_intervall=OPC_WATCHDOG_SEC) as c:
+            return await collect(c)
+
     async def probe_alarms(self, request):
         """POST {"stations":[{name, ip}]} → {"ok":true,"results":[{name, ip, ok, error?, alarms:[...]}]}
-        并行只读探测各站报警变量（最多 6 站并发，单站超时 45s；错误按站返回，不影响其他站）。"""
+        只读探测各站报警变量。站点已有采集在线会话时直接复用该会话（不新建连接、不与采集抢会话）；
+        其余站点临时连接（≤2 站并发）；单站超时 45s，错误按站返回，不影响其他站。"""
         try:
             body = await request.json()
         except Exception:
@@ -1254,17 +1308,29 @@ class App:
         stations = body.get("stations") if isinstance(body, dict) else None
         if not isinstance(stations, list) or not stations:
             return web.json_response({"ok": False, "error": "缺少 stations"})
-        sem = asyncio.Semaphore(6)
+        src = getattr(self, "source", None)
+        live_map = getattr(src, "live_clients", None) if src is not None else None
+        if not isinstance(live_map, dict):
+            live_map = {}
+        # 临时新建连接的并发限制（已有在线会话的站点复用会话，不占此名额）
+        sem = asyncio.Semaphore(2)
 
         async def one(name: str, ip: str) -> dict:
-            async with sem:
+            live = live_map.get(name)
+            if live is not None:
                 try:
-                    r = await asyncio.wait_for(self._probe_station_alarms(ip), timeout=45)
+                    r = await asyncio.wait_for(self._probe_station_alarms(ip, live_client=live), timeout=45)
                 except Exception as e:
                     r = {"ok": False, "error": f"{type(e).__name__}: {str(e)[:100]}", "alarms": []}
-                r["name"] = name
-                r["ip"] = ip
-                return r
+            else:
+                async with sem:
+                    try:
+                        r = await asyncio.wait_for(self._probe_station_alarms(ip), timeout=45)
+                    except Exception as e:
+                        r = {"ok": False, "error": f"{type(e).__name__}: {str(e)[:100]}", "alarms": []}
+            r["name"] = name
+            r["ip"] = ip
+            return r
 
         tasks = []
         for st in stations:

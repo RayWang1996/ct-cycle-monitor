@@ -46,7 +46,7 @@ ct-wave.html（单页前端，原生 Canvas，无外部依赖）
 2026-01-01 08:30:05.456 A1.end1 1
 ```
 
-- 只在边沿事件时写入（append-only）；`# baseline` 记录文件创建前的初始电平
+- 只在边沿事件时写入（append-only）；`# baseline` 记录文件创建前的初始电平（每个按天文件只写一次，站点重连不再重复追加）
 - 读取时按 `(ts, channel, value)` 回放得到任意时刻状态
 - 保留天数由 `logging.retentionDays` 配置，仅清理匹配的 `events-YYYY-MM-DD.log`
 - 日志格式简单、可读、可拷贝到任意机器分析，不引入数据库
@@ -66,6 +66,7 @@ ct-wave.html（单页前端，原生 Canvas，无外部依赖）
 - 中文变量名的 OPC UA NodeId 底层可能是 GBK 字节，不能手拼 NodeId；通过 DeviceSet → PLC → `Application.GlobalVars` 下的 GVL 逐级浏览并按显示名匹配（数组元素用 NodeId 尾部 `[i]` 下标区分同名兄弟），再逐级读成员节点；子节点只保留 `|var|` 节点（过滤 `|vprop|` 属性噪声）
 - 多个 PLC 可能使用相同设备名与相同变量名（NodeId 字符串完全相同）：订阅回调映射**必须按站隔离**（每站独立 map/handler），否则通知会串站
 - 采集服务只读，不实现写节点；启动时某个站连接失败会每 5 秒重试，不影响其他站点
+- asyncua 2.2 `Client` 自带连接健康探测（`watchdog_intervall` 默认 1s，ServerStatus 读超时上限 1s）对慢 PLC 易误判掉线，采集端统一设为 `watchdog_intervall=10`；另每秒检查底层连接状态，真正断线时抛异常由站点循环重建连接
 
 ### 3.3 消抖
 
@@ -100,7 +101,7 @@ ct-wave.html（单页前端，原生 Canvas，无外部依赖）
 | `GET /api/browse?ip=...&set=GVL` | 该 GVL 下变量列表：`{children:[显示名…], nodes:[{name, hasKids}…]}` |
 | `GET /api/browse?ip=...&set=GVL&path=0.2.1` | 按过滤后子节点序号逐级下钻，返回该节点一层子节点（同结构） |
 | `GET /api/browse?ip=...&set=GVL&path=0.2.1&node=1` | 选中节点才读：`{name, valType: bool/number/string/other, value, dtype}`（判定条件编辑器用）；旧 `&var=<变量名>` 兼容（默认 GVL） |
-| `POST /api/probe_alarms` | 自动探测报警：请求 `{stations:[{name,ip}]}` → 并行（≤6 站）只读连接各站，遍历 `Application.GlobalVars` 下所有 GVL 变量集，返回名字匹配 `^gLv\d+St\d+_`（忽略大小写）且为 BOOL 的变量 `{var, varSet(GVL 为空), label(去前缀), value}`；响应 `{ok, results:[{name,ip,ok,error?,alarms}]}`（单站失败不影响其他站），报警配置页「自动探测报警」弹窗用 |
+| `POST /api/probe_alarms` | 自动探测报警：请求 `{stations:[{name,ip}]}` → 已有采集在线会话的站点直接**复用该会话**（不新建连接、不挤占 PLC 会话），未在线站点临时连接（≤2 并发）；遍历 `Application.GlobalVars` 下所有 GVL 变量集，返回名字匹配 `^gLv\d+St\d+_`（忽略大小写）且为 BOOL 的变量 `{var, varSet(GVL 为空), label(去前缀), value}`；响应 `{ok, results:[{name,ip,ok,error?,alarms}]}`（单站失败不影响其他站），报警配置页「自动探测报警」弹窗用 |
 
 WebSocket 连接建立后客户端发送 `{"type":"load","sinceTs":0}` 拉取全量历史，服务端分块推送 `history` 后发送 `historyDone`（`sinceTs` 非法时回退 0）；随后只推送增量 `events`，并在每个站点完成基线读取后推送 `current`。
 
