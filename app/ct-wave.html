@@ -396,10 +396,12 @@
 <div id="probeOverlay" class="hidden">
   <div id="probeDialog">
     <div class="ltitle">自动探测报警</div>
-    <div id="probeHint" class="tmuted">只读连接所有已添加站点，探测 GVL 中 <code>gLv{n}St{n}_</code> 前缀的 BOOL 报警变量；勾选后点「导入选中」，再点配置页「保存」写入配置。</div>
+    <div id="probeHint" class="tmuted">只读连接所有已添加站点，探测 GVL 中 <code>gLv{n}St{n}_</code> 前缀的 BOOL 报警变量；默认全不选，勾选（或点「全选」）后点「导入选中」，再点配置页「保存」写入配置。</div>
     <div id="probeBody"></div>
     <div class="lbtns">
       <span id="probeMsg"></span>
+      <button class="tbtn" id="probeAll">全选</button>
+      <button class="tbtn" id="probeNone">清空</button>
       <button class="tbtn" id="probeCancel">取消</button>
       <button class="tbtn" id="probeImport" style="background:#1f6feb;border-color:#1f6feb;color:#fff;">导入选中</button>
     </div>
@@ -4916,7 +4918,7 @@ async function openProbeAlarms() {
         if (seen.has(key)) continue;
         seen.add(key);
         if (existing.has(key)) { skipped++; continue; }
-        newAlarms.push({ var: a.var, varSet: a.varSet || "", label: a.label || a.var, value: a.value, checked: true });
+        newAlarms.push({ var: a.var, varSet: a.varSet || "", label: a.label || a.var, value: a.value, checked: false });
       }
       probeData.push({ name: stInfo.name, ip: stInfo.ip, ok: !!r.ok, error: r.error || "", alarms, skipped, newAlarms });
     }
@@ -4970,6 +4972,13 @@ function importProbeSelected() {
 document.getElementById("btnProbeAlarms").onclick = openProbeAlarms;
 document.getElementById("probeCancel").onclick = closeProbeDialog;
 document.getElementById("probeImport").onclick = importProbeSelected;
+/* 全选 / 清空：一次性勾选或取消全部可新增报警 */
+function setProbeAllChecked(flag) {
+  for (const r of probeData) for (const a of r.newAlarms) a.checked = flag;
+  renderProbeResults();
+}
+document.getElementById("probeAll").onclick = () => setProbeAllChecked(true);
+document.getElementById("probeNone").onclick = () => setProbeAllChecked(false);
 document.getElementById("probeOverlay").addEventListener("click", (e) => {
   if (e.target && e.target.id === "probeOverlay") closeProbeDialog();
 });
