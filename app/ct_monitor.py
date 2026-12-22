@@ -25,6 +25,7 @@ import hashlib
 import hmac
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from urllib.parse import quote
 
 from aiohttp import WSMsgType, web
 
@@ -47,7 +48,6 @@ ROLES = {"admin": "管理员", "engineer": "工程师", "operator": "操作员"}
 
 def hash_password(plain: str, iterations: int = PBKDF2_ITER) -> str:
     """生成 PBKDF2-SHA256 密码哈希：pbkdf2_sha256$<迭代>$<salt_b64>$<hash_b64>"""
-    import os
     salt = os.urandom(16)
     dk = hashlib.pbkdf2_hmac("sha256", plain.encode("utf-8"), salt, iterations, dklen=32)
     return "pbkdf2_sha256${}${}${}".format(
@@ -408,6 +408,7 @@ def log(msg: str):
 # ----------------------------------------------------------------------------
 class LogStore:
     RE_FILE = re.compile(r"^events-(\d{4})-(\d{2})-(\d{2})\.log$")
+    RE_BASELINE = re.compile(r"^#\s*baseline\s+(\S+)\s+([01])\s*$")
 
     def __init__(self, log_dir: Path, retention_days: int, baseline_provider):
         self.dir = log_dir
@@ -494,12 +495,17 @@ class LogStore:
         files.sort(key=lambda x: x[0])
         return [f for _, f in files]
 
-    def last_event_states(self) -> dict:
-        """只回放事件行，得到每个通道最后一条事件的值。
+    @staticmethod
+    def _parse_ts(date_s: str, time_s: str):
+        """日志时间戳 "YYYY-MM-DD" + "HH:MM:SS.mmm" → 毫秒时间戳；解析失败返回 None。"""
+        try:
+            return int(datetime.fromisoformat(date_s + " " + time_s).timestamp() * 1000)
+        except (ValueError, OverflowError, OSError):
+            return None
 
-        页面显示状态由事件流推导，重启后对账必须以"最后事件值"为基准（不能含 baseline 注释，
-        否则重启时把实际值对齐到了 baseline 就不会补发事件，页面仍停在旧事件状态）。"""
-        states: dict = {}
+    def last_event_states_with_ts(self) -> dict:
+        """每个通道最后一条事件 (值, 时间戳ms)。仅回放事件行（不含 baseline 注释），一次遍历完成。"""
+        out: dict = {}
         for f in self._sorted_files():
             try:
                 with open(f, "r", encoding="utf-8", errors="replace") as fh:
@@ -508,10 +514,22 @@ class LogStore:
                             continue
                         parts = line.split()
                         if len(parts) >= 4:
-                            states[parts[2]] = 1 if parts[3] in ("1", "true", "True") else 0
+                            ms = self._parse_ts(parts[0], parts[1])
+                            out[parts[2]] = (1 if parts[3] in ("1", "true", "True") else 0, ms or 0)
             except OSError:
                 pass
-        return states
+        return out
+
+    def last_event_states(self) -> dict:
+        """只回放事件行，得到每个通道最后一条事件的值。
+
+        页面显示状态由事件流推导，重启后对账必须以"最后事件值"为基准（不能含 baseline 注释，
+        否则重启时把实际值对齐到了 baseline 就不会补发事件，页面仍停在旧事件状态）。"""
+        return {k: v[0] for k, v in self.last_event_states_with_ts().items()}
+
+    def last_event_states_ts(self) -> dict:
+        """每个通道最后一条事件 (值, 时间戳ms)。仅回放事件行（不含 baseline 注释）。"""
+        return {k: v[1] for k, v in self.last_event_states_with_ts().items()}
 
     def load_since(self, since_ms: int):
         """按日期顺序读日志。
@@ -520,22 +538,10 @@ class LogStore:
           events   : [[ts_ms, ch, val], ...]  (仅 ts >= since_ms)
           baseline : {ch: val}  最早出现的 baseline（= 最早事件的初始状态）
         """
-        files = []
-        for f in self.dir.glob("events-*.log"):
-            m = self.RE_FILE.match(f.name)
-            if not m:
-                continue
-            try:
-                d = date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
-            except ValueError:
-                continue
-            files.append((d, f))
-        files.sort(key=lambda x: x[0])
-
         events = []
         baseline: dict[str, int] = {}
         base_seen: set[str] = set()
-        for _, f in files:
+        for f in self._sorted_files():
             try:
                 with open(f, "r", encoding="utf-8", errors="replace") as fh:
                     for line in fh:
@@ -543,7 +549,7 @@ class LogStore:
                         if not line:
                             continue
                         if line.startswith("#"):
-                            m = re.match(r"^#\s*baseline\s+(\S+)\s+([01])\s*$", line)
+                            m = self.RE_BASELINE.match(line)
                             if m and m.group(1) not in base_seen:
                                 base_seen.add(m.group(1))
                                 baseline[m.group(1)] = int(m.group(2))
@@ -551,14 +557,11 @@ class LogStore:
                         parts = line.split()
                         if len(parts) < 4:
                             continue
-                        try:
-                            dt = datetime.strptime(parts[0] + " " + parts[1], "%Y-%m-%d %H:%M:%S.%f")
-                            ts = int(dt.timestamp() * 1000)
-                            val = 1 if parts[3] in ("1", "true", "True") else 0
-                        except Exception:
+                        ts = self._parse_ts(parts[0], parts[1])
+                        if ts is None:
                             continue
                         if ts >= since_ms:
-                            events.append([ts, parts[2], val])
+                            events.append([ts, parts[2], 1 if parts[3] in ("1", "true", "True") else 0])
             except OSError as e:
                 log(f"读取日志失败 {f.name}: {e}")
         return events, baseline
@@ -574,20 +577,31 @@ class Recorder:
         self.debounce_ms = max(0, int(debounce_ms))
         # 用"日志里最后一条事件的值"做种子：重启后若实际值不同，set_initial() 会补发边沿事件，
         # 保证页面状态（由事件推导）与 PLC 实际值一致
+        # 每个通道当前状态的起始时间（ms）：最后一条事件的时间；启动时基线读到的静默初值 = 读到时刻
         try:
-            self.states: dict[str, int] = logstore.last_event_states()
+            last = logstore.last_event_states_with_ts()
         except Exception:
-            self.states = {}
+            last = {}
+        self.states: dict[str, int] = {k: v[0] for k, v in last.items()}
+        self.state_ts: dict[str, int] = {k: v[1] for k, v in last.items()}
         self._pending: dict[str, asyncio.Task] = {}
 
     def baseline(self) -> dict[str, int]:
         return dict(self.states)
 
+    def _cancel_pending(self, ch: str):
+        t = self._pending.pop(ch, None)
+        if t:
+            t.cancel()
+
     def set_initial(self, ch: str, val: int):
-        """初始化/重连时的当前值（不产生事件；若与旧状态不同则补记事件）。"""
+        """初始化/重连/对账时的当前实际值（不产生事件；若与旧状态不同则补记事件）。
+        以实际读值为准：先取消该通道尚未落盘的消抖任务，避免旧值随后覆盖对账结果。"""
         val = 1 if val else 0
+        self._cancel_pending(ch)
         if ch not in self.states:
             self.states[ch] = val
+            self.state_ts[ch] = now_ms()
             return
         if self.states[ch] != val:
             self._commit(ch, val)
@@ -597,19 +611,16 @@ class Recorder:
         cur = self.states.get(ch)
         if cur is None:
             self.states[ch] = val
+            self.state_ts[ch] = now_ms()
             return
         if val == cur:
             # 回弹（bounce back）：取消尚未落盘的变化
-            t = self._pending.pop(ch, None)
-            if t:
-                t.cancel()
+            self._cancel_pending(ch)
             return
         if self.debounce_ms <= 0:
             self._commit(ch, val)
             return
-        old = self._pending.pop(ch, None)
-        if old:
-            old.cancel()
+        self._cancel_pending(ch)
         self._pending[ch] = asyncio.create_task(self._commit_later(ch, val))
 
     async def _commit_later(self, ch: str, val: int):
@@ -617,7 +628,8 @@ class Recorder:
             await asyncio.sleep(self.debounce_ms / 1000.0)
         except asyncio.CancelledError:
             return
-        self._pending.pop(ch, None)
+        if self._pending.get(ch) is asyncio.current_task():
+            self._pending.pop(ch, None)
         if self.states.get(ch) != val:
             self._commit(ch, val)
 
@@ -626,6 +638,7 @@ class Recorder:
         self.states[ch] = val
         ts = datetime.now()
         ts_ms = int(ts.timestamp() * 1000)
+        self.state_ts[ch] = ts_ms
         self.log.write_event(ts, ch, val, baseline=pre)
         self.hub.push_events([[ts_ms, ch, val]])
 
@@ -666,6 +679,24 @@ class OpcCollector:
         self.queue: asyncio.Queue = asyncio.Queue()
         self._tasks: list[asyncio.Task] = []
         self._consumer: asyncio.Task | None = None
+
+    async def _broadcast_current(self, channels: list):
+        """把指定通道的当前逻辑状态推给所有页面（WS 消息 current）。
+        用于站点连接/重连读完基线后主动对齐页面状态（页面早于 PLC 连接打开时兜底）。"""
+        states = {}
+        for c in channels:
+            cid = c.get("id")
+            if cid and cid in self.recorder.states:
+                states[cid] = self.recorder.states[cid]
+        if not states:
+            return
+        since = {cid: self.recorder.state_ts.get(cid, 0) for cid in states}
+        payload = json.dumps({"type": "current", "serverTime": now_ms(), "states": states, "since": since},
+                             ensure_ascii=False, separators=(",", ":"))
+        try:
+            await self.recorder.hub.broadcast(payload)
+        except Exception:
+            pass
 
     # ---- 生命周期 ----
     async def start(self):
@@ -784,9 +815,8 @@ class OpcCollector:
             for c, node in resolved:
                 try:
                     dv = await node.read_data_value(raise_on_bad_status=False)
-                    val = dv.Value.Value if dv.Value is not None else None
-                    if val is not None:
-                        self.recorder.set_initial(c["id"], to_logical(c, val))
+                    if dv.Value is not None and dv.Value.Value is not None and dv.StatusCode.value == 0:
+                        self.recorder.set_initial(c["id"], to_logical(c, dv.Value.Value))
                 except Exception as e:
                     log(f"[{name}] 读取基线失败 {c['id']}: {str(e)[:80]}")
             self.recorder.log.write_baseline_snapshot()
@@ -797,6 +827,9 @@ class OpcCollector:
             for c, node in resolved:
                 await sub.subscribe_data_change(node)
             log(f"[{name}] 已连接 plc={plc}，订阅 {len(resolved)} 个通道")
+            # 基线读取完成后把本站各通道当前逻辑状态推给所有已打开页面：
+            # 页面可能早于 PLC 连接打开（当时 current 为空/旧），否则首次启动会一直停在等待/旧状态
+            await self._broadcast_current([c for c, _ in resolved])
 
             # 5) 保持连接 + 周期对账（每 5 秒全量读当前值，与记录状态比对：
             #    订阅若漏了通知，会在下一次对账时补发事件，确保页面状态与实际一致）
@@ -809,9 +842,13 @@ class OpcCollector:
 
     @staticmethod
     async def _read_val(node):
-        dv = await node.read_data_value(raise_on_bad_status=False)
-        if dv.Value is not None and dv.Value.Value is not None and dv.StatusCode.value == 0:
-            return dv.Value.Value  # 原始值（BOOL/数值/字符串原样返回，交给 to_logical 判定）
+        # 单节点临时读取失败（超时/状态码异常）返回 None，不能让它中断对账循环导致整站重连
+        try:
+            dv = await node.read_data_value(raise_on_bad_status=False)
+            if dv.Value is not None and dv.Value.Value is not None and dv.StatusCode.value == 0:
+                return dv.Value.Value  # 原始值（BOOL/数值/字符串原样返回，交给 to_logical 判定）
+        except Exception:
+            pass
         return None
 
 
@@ -846,8 +883,10 @@ class Hub:
                 self.remove(ws)
 
     async def broadcast(self, payload: str):
-        for ws in list(self.clients.keys()):
-            await self.send(ws, payload)
+        wss = list(self.clients.keys())
+        if wss:
+            # 并行发送：单个慢客户端不拖累其他页面（send 内部已捕获异常并移除断开连接）
+            await asyncio.gather(*(self.send(ws, payload) for ws in wss))
 
     async def flush_loop(self):
         while True:
@@ -1004,7 +1043,6 @@ class App:
         except Exception as e:
             log(f"导出报表失败: {type(e).__name__}: {e}")
             return web.Response(status=500, text=f"导出报表失败: {e}")
-        from urllib.parse import quote
         headers = {
             "Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             "Content-Disposition": f"attachment; filename=\"ct_report.xlsx\"; filename*=UTF-8''{quote(filename)}",
@@ -1013,40 +1051,42 @@ class App:
         return web.Response(body=data, headers=headers)
 
     # ---- 变量树浏览（配置弹窗 ⋯ 按钮用；Application.GlobalVars 下的 GVL 变量集 → 变量 → 任意层成员，按子节点序号递归懒加载） ----
-    async def _browse_top(self, ip: str) -> dict:
-        if Client is None:
-            return {"ok": False, "error": "asyncua 未安装"}
+    async def _browse_with(self, ip: str, fn):
+        """统一打开 OPC UA 客户端并解析 PLC 名，再交给 fn(client, plc) 执行（找不到 PLC 名返回错误）。"""
         port = int(self.cfg.get("opcua", {}).get("port", 4840))
         url = f"opc.tcp://{ip}:{port}"
         async with Client(url, timeout=8) as c:
             plc = await find_plc_name(c)
             if not plc:
                 return {"ok": False, "error": "未找到 PLC 名（DeviceSet）"}
+            return await fn(c, plc)
+
+    async def _browse_top(self, ip: str) -> dict:
+        if Client is None:
+            return {"ok": False, "error": "asyncua 未安装"}
+
+        async def run(c, plc):
             sets = await browse_sets(c, plc)
             if not sets:
                 # 兜底：GlobalVars 不可浏览时仍提供 GVL 入口（老行为）
                 return {"ok": True, "plc": plc, "items": ["GVL"]}
             return {"ok": True, "plc": plc, "items": list(sets.keys())}
 
-    async def _browse_set_node(self, c, plc: str, set_name: str):
-        """按名字取 GlobalVars 下某 GVL（变量集）节点；GVL 可回退直接构造（ASCII 名）。"""
-        return await resolve_set_node(c, plc, set_name)
+        return await self._browse_with(ip, run)
 
     async def _browse_set_vars(self, ip: str, set_name: str) -> dict:
         if Client is None:
             return {"ok": False, "error": "asyncua 未安装"}
-        port = int(self.cfg.get("opcua", {}).get("port", 4840))
-        url = f"opc.tcp://{ip}:{port}"
-        async with Client(url, timeout=8) as c:
-            plc = await find_plc_name(c)
-            if not plc:
-                return {"ok": False, "error": "未找到 PLC 名（DeviceSet）"}
-            snode = await self._browse_set_node(c, plc, set_name)
+
+        async def run(c, plc):
+            snode = await resolve_set_node(c, plc, set_name)
             if snode is None:
                 return {"ok": False, "error": f"找不到变量集: {set_name}"}
             out = await list_children(snode)
             out["ok"] = True
             return out
+
+        return await self._browse_with(ip, run)
 
     async def _browse_var_children(self, ip: str, var_name: str, set_name: str = "GVL") -> dict:
         """旧调用兼容（无 set 时默认 GVL）：按变量名取一层子节点。"""
@@ -1057,16 +1097,11 @@ class App:
         path 某一项是字符串时按显示名匹配（旧 ?var= 兼容）；整数按过滤后子节点序号取。"""
         if Client is None:
             return {"ok": False, "error": "asyncua 未安装"}
-        port = int(self.cfg.get("opcua", {}).get("port", 4840))
-        url = f"opc.tcp://{ip}:{port}"
-        async with Client(url, timeout=8) as c:
-            plc = await find_plc_name(c)
-            if not plc:
-                return {"ok": False, "error": "未找到 PLC 名（DeviceSet）"}
-            snode = await self._browse_set_node(c, plc, set_name)
-            if snode is None:
+
+        async def run(c, plc):
+            node = await resolve_set_node(c, plc, set_name)
+            if node is None:
                 return {"ok": False, "error": f"找不到变量集: {set_name}"}
-            node = snode
             for i, step in enumerate(path):
                 if isinstance(step, int):
                     try:
@@ -1082,17 +1117,15 @@ class App:
             out["ok"] = True
             return out
 
+        return await self._browse_with(ip, run)
+
     async def _browse_node_info(self, ip: str, set_name: str, path: list) -> dict:
         """选中变量时才读：返回该节点的类型/当前值/dtype（判定条件编辑器用）。"""
         if Client is None:
             return {"ok": False, "error": "asyncua 未安装"}
-        port = int(self.cfg.get("opcua", {}).get("port", 4840))
-        url = f"opc.tcp://{ip}:{port}"
-        async with Client(url, timeout=8) as c:
-            plc = await find_plc_name(c)
-            if not plc:
-                return {"ok": False, "error": "未找到 PLC 名（DeviceSet）"}
-            snode = await self._browse_set_node(c, plc, set_name)
+
+        async def run(c, plc):
+            snode = await resolve_set_node(c, plc, set_name)
             if snode is None:
                 return {"ok": False, "error": f"找不到变量集: {set_name}"}
             try:
@@ -1102,6 +1135,8 @@ class App:
             vtype, val, dtype = await read_val_type(c, node)
             return {"ok": True, "name": names[-1] if names else "", "valType": vtype,
                     "value": val, "dtype": dtype}
+
+        return await self._browse_with(ip, run)
 
     async def browse_station(self, request):
         ip = (request.query.get("ip") or "").strip()
@@ -1195,7 +1230,10 @@ class App:
                     continue
                 t = data.get("type")
                 if t == "load":
-                    since = int(data.get("sinceTs") or 0)
+                    try:
+                        since = int(data.get("sinceTs") or 0)
+                    except (TypeError, ValueError):
+                        since = 0
                     await self._send_initial(ws, since)
                 elif t == "login":
                     session = self._check_login(data.get("username"), data.get("password"))
@@ -1241,7 +1279,8 @@ class App:
     async def _send_initial(self, ws, since_ms: int):
         await self.hub.send(ws, json.dumps({"type": "config", "config": self.cfg},
                                            ensure_ascii=False, separators=(",", ":")))
-        events, baseline = self.log.load_since(since_ms)
+        # 读日志放到线程里执行，避免大日志解析阻塞主事件循环（OPC 订阅 / 实时推送）
+        events, baseline = await asyncio.to_thread(self.log.load_since, since_ms)
         chunk = 5000
         for i in range(0, len(events), chunk):
             payload = json.dumps({"type": "history", "events": events[i:i + chunk]},
@@ -1249,7 +1288,7 @@ class App:
             await self.hub.send(ws, payload)
         await self.hub.send(ws, json.dumps(
             {"type": "historyDone", "serverTime": now_ms(), "baseline": baseline,
-             "current": dict(self.recorder.states)},
+             "current": dict(self.recorder.states), "since": dict(self.recorder.state_ts)},
             ensure_ascii=False, separators=(",", ":")))
 
     @staticmethod
@@ -1452,17 +1491,17 @@ class App:
                     line_cfg["yieldPct"] = y
                 for key in ("startTime", "endTime"):
                     val = line_cfg.get(key)
-                    if val is not None and not re.match(r"^\d{2}:\d{2}$", str(val)):
+                    if val is None:
+                        continue
+                    if not re.match(r"^\d{2}:\d{2}$", str(val)):
                         raise ValueError(f"{key} 格式需为 HH:MM")
+                    hh, mm = [int(x) for x in str(val).split(":")]
+                    if not (0 <= hh <= 23 and 0 <= mm <= 59):
+                        raise ValueError(f"{key} 时间超出范围")
                 st_t, et_t = line_cfg.get("startTime"), line_cfg.get("endTime")
                 if st_t and et_t:
-                    try:
-                        sh, sm = [int(x) for x in str(st_t).split(":")]
-                        eh, em = [int(x) for x in str(et_t).split(":")]
-                    except Exception:
-                        raise ValueError("上班/下班时间格式错误")
-                    if not (0 <= sh <= 23 and 0 <= eh <= 23 and 0 <= sm <= 59 and 0 <= em <= 59):
-                        raise ValueError("上班/下班时间超出范围")
+                    sh, sm = [int(x) for x in str(st_t).split(":")]
+                    eh, em = [int(x) for x in str(et_t).split(":")]
                     if eh * 60 + em <= sh * 60 + sm:
                         raise ValueError("下班时间需晚于上班时间")
             retention = int(cfg["logging"].get("retentionDays", 2))

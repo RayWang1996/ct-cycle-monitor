@@ -7,6 +7,7 @@
 - 工作角色“无”（显式 workRole=none）不参与配对/周期/统计
 - 按小时报警汇总：触发记在触发时刻所在小时，时长跨整点切分
 """
+import json
 import shutil
 import sys
 import tempfile
@@ -23,26 +24,15 @@ import exporter  # noqa: E402
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
-# 测试用固定配置（与真实产线无关，使用示例站点 A1 / F 与示例通道 id）
-cfg = {
-    "logging": {"retentionDays": 2, "debounceMs": 20},
-    "stats": {"minCycleSec": 2},
-    "breaks": [],
-    "stations": [
-        {"name": "A1", "ip": "192.0.2.10", "channels": [
-            {"id": "A1.start1", "var": "DemoCylinderA", "label": "Demo A", "type": "lift", "workRole": "start"},
-            {"id": "A1.end1", "var": "DemoCylinderA", "label": "Demo A", "type": "lift", "workRole": "end"},
-            {"id": "A1.start2", "var": "DemoCylinderA2", "label": "Demo A2", "type": "lift", "workRole": "none"},
-            {"id": "A1.end2", "var": "DemoCylinderA2", "label": "Demo A2", "type": "lift", "workRole": "end"},
-            {"id": "A1.alarm1", "var": "DemoAlarmA", "label": "Demo Alarm", "member": "", "type": "alarm", "workRole": "alarm"},
-        ]},
-        {"name": "F", "ip": "192.0.2.10", "channels": [
-            {"id": "F.start1", "var": "DemoCylinderF", "label": "Demo F", "type": "lift", "workRole": "start"},
-            {"id": "F.end1", "var": "DemoCylinderF", "label": "Demo F", "type": "lift", "workRole": "end"},
-            {"id": "F.alarm1", "var": "DemoAlarmF", "label": "Demo Alarm F", "member": "", "type": "alarm", "workRole": "alarm"},
-        ]},
-    ],
-}
+cfg = json.loads((APP_DIR / "config.json").read_text(encoding="utf-8"))
+# 测试用固定参数（不受线上配置里手动修改的阈值/休息时段影响）
+cfg["stats"] = {"minCycleSec": 2}
+cfg["breaks"] = []
+# D.start2 设为工作角色“无”（显式 none）：即使有电平事件也不参与配对/统计
+for st in cfg["stations"]:
+    for ch in st["channels"]:
+        if ch.get("id") == "D.start2":
+            ch["workRole"] = "none"
 
 tmp = Path(tempfile.mkdtemp(prefix="ct_test_logs_"))
 log = cm.LogStore(tmp, 2, lambda: {})
@@ -61,26 +51,95 @@ def ev_at(dt, ch, val):
 
 # ---------- 合并口径单测（与页面 mergeCylRaw 同逻辑） ----------
 # 等待优先：工作 0→5000，等待 3000→4000 -> 0-3000 工作 / 3000-4000 等待 / 4000-5000 工作
-seq = exporter._cyl_state_events([(0, 1), (5000, 0)], [(3000, 1), (4000, 0)], 0, 0)
+seq = exporter._cyl_state_events([([(0, 1), (5000, 0)], 0)], [([(3000, 1), (4000, 0)], 0)])
 assert seq == [(0, 1), (3000, 0), (4000, 1), (5000, 0)], f"等待优先合并不对: {seq}"
 # 同毫秒：工作下降 + 等待上升 -> 只出一次 1→0
-seq = exporter._cyl_state_events([(0, 1), (5000, 0)], [(5000, 1)], 0, 0)
+seq = exporter._cyl_state_events([([(0, 1), (5000, 0)], 0)], [([(5000, 1)], 0)])
 assert seq == [(0, 1), (5000, 0)], f"同毫秒合并不对: {seq}"
 # 初始电平：工作 TRUE 且 等待 FALSE -> 初始工作；双 TRUE -> 初始等待（不出状态变化）
-assert exporter._cyl_state_events([(1000, 0)], [], 1, 0) == [(1000, 0)]
-assert exporter._cyl_state_events([(1000, 0)], [], 1, 1) == []
-assert exporter._cyl_state_events([], [], 1, 1) == []
+assert exporter._cyl_state_events([([(1000, 0)], 1)], []) == [(1000, 0)]
+assert exporter._cyl_state_events([([(1000, 0)], 1)], [([], 1)]) == []
+assert exporter._cyl_state_events([([], 1)], [([], 1)]) == []
+# 多通道同组：工作 = 任一工作通道 TRUE；等待 = 任一等待通道 TRUE（等待优先）
+seq = exporter._cyl_state_events(
+    [([(0, 1), (10, 0)], 0), ([(2, 1), (20, 0)], 0)],   # 两个工作通道
+    [([(15, 1), (18, 0)], 0)],                          # 一个等待通道
+)
+assert seq == [(0, 1), (15, 0), (18, 1), (20, 0)], f"多通道 OR 合并/等待优先不对: {seq}"
+# 多等待通道：任一等待 TRUE 即等待
+seq = exporter._cyl_state_events(
+    [([(0, 1), (10, 0)], 0)],
+    [([(3, 1), (4, 0)], 0), ([(6, 1), (7, 0)], 0)],
+)
+assert seq == [(0, 1), (3, 0), (4, 1), (6, 0), (7, 1), (10, 0)], f"多等待通道不对: {seq}"
 print("_cyl_state_events OK")
 
+# ---------- 工作角色分组（工作n/等待n） ----------
+cfg_grp = {"stations": [{"name": "Z", "channels": [
+    {"id": "Z.w1", "type": "lift", "workRole": "start3", "var": "V1", "label": "三组"},
+    {"id": "Z.w2", "type": "lift", "workRole": "start3", "var": "V2"},
+    {"id": "Z.d1", "type": "lift", "workRole": "end3", "var": "V3"},
+    {"id": "Z.d2", "type": "lift", "workRole": "end3", "var": "V4"},
+    {"id": "Z.n1", "type": "lift", "workRole": "none", "var": "V5"},
+    {"id": "Z.s1", "type": "lift", "workRole": "start5", "var": "V6"},
+    {"id": "Z.e5", "type": "lift", "workRole": "end5", "var": "V7"},
+]}]}
+zcy = exporter.station_cylinders(cfg_grp)
+assert len(zcy["Z"]) == 2, zcy
+idx3, lab3, var3, ups3, dns3 = zcy["Z"][0]
+assert idx3 == 1 and lab3 == "三组" and ups3 == ["Z.w1", "Z.w2"] and dns3 == ["Z.d1", "Z.d2"], zcy
+assert zcy["Z"][1][3] == ["Z.s1"] and zcy["Z"][1][4] == ["Z.e5"], zcy
+rmap = exporter.station_role_map(cfg_grp["stations"][0])
+assert rmap["Z.w1"] == ("start", 3) and rmap["Z.d2"] == ("end", 3) and "Z.n1" not in rmap
+print("station_cylinders / station_role_map OK")
+
 # ---------- 工作角色解析 ----------
-assert exporter._work_role({"id": "A1.start2", "member": "WP_Done", "workRole": "none"}) == "", "显式 none 应返回无角色"
+assert exporter._work_role({"id": "D.start2", "member": "WP_Done", "workRole": "none"}) == "", "显式 none 应返回无角色"
 assert exporter._work_role({"id": "X.start3", "workRole": ""}) == "start", "空 workRole 回退 id 后缀 start"
 assert exporter._work_role({"id": "X.end3", "workRole": ""}) == "end", "空 workRole 回退 id 后缀 end"
-assert exporter._work_role({"id": "X.ch1", "member": "WP_Done", "workRole": ""}) == "start", "空 workRole 回退成员名 WP_Done"
-assert exporter._work_role({"id": "X.ch2", "member": "HP_Done"}) == "end", "成员名 HP_Done -> 等待"
+assert exporter._work_role({"id": "J.ch1_5904", "member": "WP_Done", "workRole": ""}) == "start", "空 workRole 回退成员名 WP_Done"
+assert exporter._work_role({"id": "J.ch1_5905", "member": "HP_Done"}) == "end", "成员名 HP_Done -> 等待"
+assert exporter._work_role({"id": "X.any", "workRole": "start7"}) == "start", "显式 start7"
+assert exporter._work_role({"id": "X.any", "workRole": "end10"}) == "end", "显式 end10"
 print("_work_role OK")
 
+# ---------- 工作时间 = 上班~下班 ∩ 运行时长信号 TRUE ----------
+day_ms = int(datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp() * 1000)
+cfg_wt = {"runtime": {"id": "runtime", "var": "X"},
+          "line": {"startTime": "08:30", "endTime": "20:00"}}
+evs_wt = [
+    (day_ms + 8 * 3600000, "runtime", 1),          # 08:00 开灯（上班前）
+    (day_ms + 10 * 3600000, "runtime", 0),         # 10:00 关灯
+    (day_ms + 11 * 3600000, "runtime", 1),         # 11:00 开灯
+]
+segs = exporter.work_time_segments(cfg_wt, evs_wt, {}, day_ms, day_ms + 86400000,
+                                   now_ms=day_ms + 15 * 3600000)
+assert segs == [(day_ms + 8 * 3600000 + 30 * 60000, day_ms + 10 * 3600000),
+                (day_ms + 11 * 3600000, day_ms + 15 * 3600000)], segs
+# 报警统计仅计工作时间：上班前触发的报警不计次数；跨入工作时间的时长只计重叠部分
+cfg_aw = {"runtime": {"id": "runtime", "var": "X"}, "line": {"startTime": "08:30", "endTime": "20:00"},
+          "stations": [{"name": "S", "channels": [
+              {"id": "S.alarm1", "type": "alarm", "label": "A", "var": "V", "workRole": "alarm"}]}]}
+evs_aw = [
+    (day_ms + 8 * 3600000 + 20 * 60000, "runtime", 1),        # 08:20 开灯
+    (day_ms + 8 * 3600000 + 24 * 60000, "runtime", 0),        # 08:24 关灯
+    (day_ms + 8 * 3600000 + 40 * 60000, "runtime", 1),        # 08:40 开灯
+    (day_ms + 9 * 3600000, "runtime", 0),                     # 09:00 关灯
+    (day_ms + 8 * 3600000 + 25 * 60000, "S.alarm1", 1),       # 08:25 报警（上班前，工作时间外）
+    (day_ms + 8 * 3600000 + 50 * 60000, "S.alarm1", 0),       # 08:50 解除
+]
+res_aw = exporter.collect_alarm_stats(cfg_aw, evs_aw, {}, now_ms=day_ms + 10 * 3600000)
+assert res_aw[0]["count"] == 0, f"工作时间外触发不应计数: {res_aw[0]['count']}"
+assert abs(res_aw[0]["dur_sec"] - 600.0) < 1e-6, f"应只计 08:40-08:50 共 600s: {res_aw[0]['dur_sec']}"
+assert res_aw[0]["last_trig"] is None, "工作时间外触发不应更新最近触发"
+print("work_time_segments / 报警仅计工作时间 OK")
+
 # ---------- 构造电平事件（按时间升序写入，保持日志时间顺序） ----------
+# 报警统计仅计工作时间：测试当天窗口覆盖全天，且运行时长信号从 fixed 前 10 秒起全程 TRUE
+cfg["line"] = dict(cfg.get("line") or {})
+cfg["line"]["startTime"] = "00:00"
+cfg["line"]["endTime"] = "23:59"
+ev_at(fixed - timedelta(seconds=10), "runtime", 1)
 # A1 气缸（工作=A1.start1，等待=A1.end1）：工作段 5s / 4s / 1s(过滤) / 6s；等待段 7s / 14s / 3s
 ev(0, "A1.start1", 1)
 ev(5, "A1.start1", 0); ev(5, "A1.end1", 1)
@@ -102,8 +161,8 @@ ev(15, "F.start1", 0)                             # 双 OFF -> 等待
 ev(17, "F.start1", 1)                             # 双 OFF 等待 2s -> 工作开始
 ev(20, "F.end1", 1); ev(20, "F.start1", 0)        # 工作段 3s
 
-# A1.start2 角色=无：事件应被忽略（不参与配对/周期/统计）
-ev(1, "A1.start2", 1); ev(7, "A1.start2", 0); ev(7, "A1.end2", 1); ev(12, "A1.end2", 0)
+# D.start2 角色=无：事件应被忽略（不参与配对/周期/统计）
+ev(1, "D.start2", 1); ev(7, "D.start2", 0); ev(7, "D.end2", 1); ev(12, "D.end2", 0)
 
 # 报警通道 A1.alarm1：2 次报警（2s / 5s，累计 7s）
 ev(1, "A1.alarm1", 1); ev(3, "A1.alarm1", 0)
@@ -123,7 +182,7 @@ print("F cycles:", [round(c["dur"], 2) for c in f1])
 assert sorted(round(c["dur"], 2) for c in a1) == [4.0, 5.0, 6.0], "A1 过滤/统计不对"
 assert sorted(round(c["dur"], 2) for c in f1) == [3.0, 3.0, 6.0], "F 等待优先/双 OFF 口径不对"
 assert round(min(c["gap"] for c in f1 if c["gap"] is not None), 2) == 2.0, "F 双 OFF 等待 2s 不对"
-assert not any(c["var"] == "DemoCylinderA2" for c in cycles), "角色为无的通道不应产生周期"
+assert not [c for c in cycles if c["station"] == "D"], "角色为无的通道不应产生周期"
 
 data, fname = exporter.build_report(cfg, log)
 out = Path(tempfile.gettempdir()) / "ct_report_test.xlsx"
@@ -168,15 +227,16 @@ assert hdr_row and tot_row
 col = {n: hdr_row.index(n) for n in ("A1", "F")}
 assert tot_row[col["A1"]] == 3 and tot_row[col["F"]] == 3 and tot_row[-1] == 6
 
-# 等待时间统计：A1 通道行 等待次数 2、平均 5.0、最大 7、最小 3；F 等待次数 2、平均 3.0、最大 4、最小 2
+# 等待时间统计：A1 通道行 等待次数 2、平均 5.0、最大 7、最小 3
 ws_w = wb["等待时间统计"]
 a1_w = None
 f_w = None
 for row in ws_w.iter_rows(values_only=True):
-    if row and row[2] == "DemoCylinderA" and row[0] == "A1" and a1_w is None:
-        a1_w = row
-    if row and row[2] == "DemoCylinderF" and row[0] == "F" and f_w is None:
-        f_w = row
+    if row and isinstance(row[2], str) and row[2].startswith("CyFB"):
+        if row[0] == "A1" and a1_w is None:
+            a1_w = row
+        if row[0] == "F" and f_w is None:
+            f_w = row
 print("A1 等待行:", a1_w[:10] if a1_w else None)
 print("F 等待行:", f_w[:10] if f_w else None)
 assert a1_w and a1_w[3] == 2 and abs(a1_w[4] - 5.0) < 1e-6 and abs(a1_w[8] - 7.0) < 1e-6 and abs(a1_w[9] - 3.0) < 1e-6
@@ -204,7 +264,7 @@ found_sec = False
 for row in ws_a.iter_rows(values_only=True):
     if not row or row[0] is None:
         continue
-    if row[0] == "按小时报警汇总（保留期全量）":
+    if isinstance(row[0], str) and row[0].startswith("按小时报警汇总"):
         found_sec = True
         continue
     if not found_sec:

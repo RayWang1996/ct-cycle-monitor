@@ -21,15 +21,16 @@ ct-wave.html（单页前端，原生 Canvas，无外部依赖）
 
 ### 2.1 通道模型
 
-- **lift 通道**：对应一个顶升/工作气缸，通常成对配置为「工作(start)」与「等待(end)」：
-  - 合并口径（按电平，等待优先）：工作通道 TRUE 且 等待通道 FALSE → 状态 1（工作 / 绿）；等待通道 TRUE（不管工作通道是否为 TRUE）或双 OFF → 状态 0（等待 / 蓝）
-  - 对两通道全部跳变（上升 + 下降）与初始电平求状态，只输出真实状态变化；同一毫秒跳变先合并再判定
-  - 配对优先按通道 `id` 后缀（`<站>.startN` ↔ `<站>.endN`），否则按 `var`
-  - `workRole=none`（角色「无」，新建通道默认）：不配对、不参与统计，仅记录日志并画单通道 0/1 波形（左侧显示 TRUE / FALSE）；旧配置空 `workRole` 按 id 后缀 / 成员名兼容推断
-  - 日志始终按两个原始通道分别记录
+- **lift 通道 — 工作/等待分组（工作n / 等待n）**：同站同组号的所有通道（可多个工作、多个等待）合并为一条轨：
+  - `workRole` 取值 `start1`..`start10` / `end1`..`end10`（工作1–10 / 等待1–10）、`none`（无）、`alarm`；旧值 `start`/`end`/空按 id 后缀数字 → 组号，否则按 `var` 同组顺序分配组号（前端 `buildStationRoleMap` 与导出 `station_role_map` 同一算法）
+  - 合并口径（按电平，等待优先）：`工作 = 任一工作通道 TRUE`，`等待 = 任一等待通道 TRUE`；仅等待全部 OFF 且工作有 TRUE → 状态 1（工作 / 绿）；等待任一 TRUE（不管工作通道是否为 TRUE）或双 OFF → 状态 0（等待 / 蓝）
+  - 对组内全部通道的全部跳变（上升 + 下降）与初始电平求状态，只输出真实状态变化；同一毫秒跳变先合并再判定
+  - 每组在主图只占 1 行、只产出一套周期/产量/等待统计；修改 `workRole` 不影响 PLC 订阅（不重连）
+  - `workRole=none`（角色「无」，新建通道默认）：不分组、不参与统计，单独一行画单通道 0/1 波形（左侧显示 TRUE / FALSE）
+  - 日志始终按各原始通道分别记录
 - **alarm 通道**：`type=alarm`、`workRole=alarm`、`member` 为空 → 直接订阅 GVL 中的独立 BOOL 报警变量；不参与周期配对与统计，主图不画泳道，而是以站点级红色阴影与名称叠加显示
 - **worktime 通道**：顶层 `runtime` 配置（运行时长统计信号），不在站点通道中；用于计算工时、OEE、关灯休息区间
-- **disabled 字段（可选，缺省=启用）**：通道级纯展示/统计开关。后端仍照常订阅并写日志（不参与重连判定）；前端不画泳道，且该通道被排除在周期/产量/等待/OEE/瓶颈/报警统计与报警阴影/报警列表、Excel 报表之外。同一气缸只禁用一条（开始或结束）时，另一条按单通道波形显示，且因配对不完整不参与周期统计
+- **disabled 字段（可选，缺省=启用）**：通道级纯展示/统计开关。后端仍照常订阅并写日志（不参与重连判定）；前端不画泳道，且该通道被排除在周期/产量/等待/OEE/瓶颈/报警统计与报警阴影/报警列表、Excel 报表之外。同组只禁用部分通道时按剩余启用通道合并计算；一组全部禁用则该组不显示、不参与统计
 - **判定条件（`invert` / `cond`，二选一互斥）**：决定变量原始值何时算逻辑 TRUE，只在采集端 raw→逻辑值边界换算（`to_logical(ch, raw)`）：
   - BOOL：`invert`（可选布尔，缺省=false 即 ON）—— ON = 变量为 1 时逻辑 TRUE；OFF（`invert: true`）= 变量为 0 时逻辑 TRUE
   - 数值 / 字符串：`cond: {op, value}`，`op` ∈ `eq/ne/gt/ge/lt/le`（界面 `= ≠ > ≥ < ≤`）；`value` 为字符串时只允许 `eq/ne`；条件成立 → 1，优先于 `invert`
@@ -57,7 +58,7 @@ ct-wave.html（单页前端，原生 Canvas，无外部依赖）
 1. **启动种子**：Recorder 种子取日志中最后一条事件值（不含 baseline 注释），再与 OPC UA 实际值比较，不一致时立即补发边沿事件
 2. **新文件 baseline**：写首条事件前先取事件发生前状态作为 baseline，避免丢失初始电平
 3. **周期对账**：每 5 秒全量读一次所有通道当前值，兜底订阅漏通知（补发事件，时间戳为对账时刻）
-4. **historyDone 对账**：服务端在 `historyDone` 中携带当前实际值，前端页面二次校验
+4. **historyDone / current 对账**：服务端在 `historyDone` 中携带当前实际值 `current` 与状态起始时间 `since`（`Recorder.state_ts`：最后一条事件时间；启动基线静默初值 = 读到时刻），前端 `reconcileCurrent` 二次校验（无事件通道设 base/since，末值不符补事件）；站点基线读完/重连后服务端主动广播 `{"type":"current","serverTime","states","since"}`，页面早于 PLC 连接打开时也能立即对齐；无跳变泳道计时与启动即报警的报警起点均用 `since` 锚点
 5. **前端防御**：折叠与初始状态相同的冗余跳变，同值事件不画时间标签
 
 ### 3.2 多站 OPC UA 细节
@@ -85,7 +86,7 @@ ct-wave.html（单页前端，原生 Canvas，无外部依赖）
 - **OEE**：`下线数量 ÷ (运行时长 ÷ 理论节拍) × 良率%`；分站 OEE（仅导出报表）使用各站当日产量同式计算
 - **按小时 OEE**：每小时下线站产量 ÷（该小时运行时长 ÷ 理论节拍）× 良率%；小时运行时长 = 该小时 ∩ [上班,下班] 内运行时长信号 TRUE 累计并扣除固定休息
 - **统计日期筛选**：统计页按天过滤，默认仅当天；顶部「统计日期」多选复选，工作时长/等待时长/按小时OEE/报警统计统一按所选日期过滤（报警持续段按日裁剪）
-- **报警统计**：报警通道 1 状态区间重建；触发次数 = 0→1 上升沿次数；页面报警统计页按所选日期过滤，每日附按小时表（整线触发次数 = 触发时刻落在该小时的次数之和；累计时长 = 报警段与小时重叠时长，跨小时切分、多报警同时各自累计），点左侧 ▸ 展开该小时各站报警明细；导出报表「报警统计」含分站汇总 / 变量明细 / 事件明细 / 按小时报警汇总（保留期全量）
+- **报警统计**：报警通道 1 状态区间重建；触发次数 = 0→1 上升沿次数；页面报警统计页按所选日期过滤，每日附按小时表（整线触发次数 = 触发时刻落在该小时的次数之和；累计时长 = 报警段与小时重叠时长，跨小时切分、多报警同时各自累计），点左侧 ▸ 展开该小时各站报警明细；导出报表「报警统计」含分站汇总 / 变量明细 / 事件明细 / 按小时报警汇总（保留期全量）。**所有报警统计仅计工作时间** = 每日 `[line.startTime, line.endTime]` ∩ 运行时长信号（runtime 通道）为 TRUE 的时段：触发次数只计工作时间内的 0→1、时长按与工作时段重叠、最近触发只取工作时间内；工作时间外的小时不显示；报警事件明细（Excel）保留原始段；未配置 runtime 时退化为上班~下班窗口；当前报警中为实时状态
 - **瓶颈站点**：今日平均节拍（有效周期用时均值）最长的站点
 
 ## 5. HTTP / WebSocket 协议
@@ -93,14 +94,14 @@ ct-wave.html（单页前端，原生 Canvas，无外部依赖）
 | 路径 | 说明 |
 |---|---|
 | `GET /` | 前端页面（单文件 `ct-wave.html`） |
-| `GET /ws` | WebSocket：`load` → `config` / `history`（分块）/ `historyDone`(baseline, current) → `events`；`login` / `logout` / `saveConfig` / `userOp` 等 |
+| `GET /ws` | WebSocket：`load` → `config` / `history`（分块）/ `historyDone`(baseline, current, since) → `events`；站点基线读完主动广播 `current`(states, since)；`login` / `logout` / `saveConfig` / `userOp` 等 |
 | `GET /api/export` | 下载保留期全量日志生成的 Excel 报表（缺 openpyxl 返回 501） |
 | `GET /api/browse?ip=...` | 变量树顶层：`GlobalVars` 下的 GVL 变量集列表（GlobalVars 不可浏览时回退 `["GVL"]`） |
 | `GET /api/browse?ip=...&set=GVL` | 该 GVL 下变量列表：`{children:[显示名…], nodes:[{name, hasKids}…]}` |
 | `GET /api/browse?ip=...&set=GVL&path=0.2.1` | 按过滤后子节点序号逐级下钻，返回该节点一层子节点（同结构） |
 | `GET /api/browse?ip=...&set=GVL&path=0.2.1&node=1` | 选中节点才读：`{name, valType: bool/number/string/other, value, dtype}`（判定条件编辑器用）；旧 `&var=<变量名>` 兼容（默认 GVL） |
 
-WebSocket 连接建立后客户端发送 `{"type":"load","sinceTs":0}` 拉取全量历史，服务端分块推送 `history` 后发送 `historyDone`；随后只推送增量 `events`。
+WebSocket 连接建立后客户端发送 `{"type":"load","sinceTs":0}` 拉取全量历史，服务端分块推送 `history` 后发送 `historyDone`（`sinceTs` 非法时回退 0）；随后只推送增量 `events`，并在每个站点完成基线读取后推送 `current`。
 
 ## 6. 配置与权限
 

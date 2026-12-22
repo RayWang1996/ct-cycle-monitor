@@ -45,7 +45,7 @@
           "member": "WP_Done",
           "type": "lift",
           "label": "工位1",
-          "workRole": "start"
+          "workRole": "start1"
         },
         {
           "id": "DEMO.end1",
@@ -53,7 +53,7 @@
           "member": "HP_Done",
           "type": "lift",
           "label": "工位1",
-          "workRole": "end"
+          "workRole": "end1"
         },
         {
           "id": "DEMO.alarm1",

@@ -506,6 +506,7 @@ const S = {
   user: null,            // 登录会话 { username, role: admin|engineer|operator, isBoss }
   cylCache: null,        // 气缸泳道缓存
   lastTs: 0,
+  dataEpoch: 0,          // 数据版本（任何事件/基线变化都会递增，用于日期列表等缓存失效）
 };
 
 
@@ -560,11 +561,17 @@ function timeToX(t) { return LEFTW + (t - S.viewStart) / S.msPerPx; }
 function xToTime(x) { return S.viewStart + (x - LEFTW) * S.msPerPx; }
 
 /* ---------------- 配置应用 ---------------- */
-/* 通道工作角色：start = 工作（工作通道），end = 等待（等待通道），none = 无（显式不参与工作/等待配对与统计）。
-   优先 workRole 字段；空值按旧规则兼容推断：id 后缀（.startN / .endN）→ 成员名（WP_Done / HP_Done） */
-function chWorkRole(ch) {
-  if (ch.workRole === "none") return "";
-  if (ch.workRole === "start" || ch.workRole === "end") return ch.workRole;
+/* ---------------- 通道工作角色（工作n / 等待n 分组） ----------------
+   workRole 取值：
+     - "start1".."start10" / "end1".."end10"：显式 工作n / 等待n；同站同 n 的所有通道组成一组
+       （可有多个工作、多个等待），每组只占主图一行、只产出一套周期统计
+     - "none"：无（不分组，单独一行显示，不参与统计）；"alarm"：报警通道
+     - 旧值 "start"/"end"/""：按旧规则推断 kind（id 后缀 .startN/.endN → 成员名 WP_Done/HP_Done）；
+       组号取 id 后缀数字，否则按 var 同组并顺序分配该站最小可用正整数（旧配置兼容） */
+function _legacyRoleKind(ch) {
+  const r = ch.workRole;
+  if (r === "none" || r === "alarm") return "";
+  if (r === "start" || r === "end") return r;
   const m = /\.(start|end)\d+$/i.exec(ch.id || "");
   if (m) return m[1].toLowerCase();
   const lastMember = String(ch.member || "").split(".").pop();
@@ -572,15 +579,63 @@ function chWorkRole(ch) {
   if (lastMember === "HP_Done") return "end";
   return "";
 }
+/* 单通道角色（兼容旧调用）：只返回 start / end / ""，不含组号 */
+function chWorkRole(ch) {
+  const m = /^(start|end)\d+$/i.exec(String(ch.workRole || ""));
+  if (m) return m[1].toLowerCase();
+  return _legacyRoleKind(ch);
+}
+/* 计算站点内每个 lift 通道的 {kind, group} → Map(ch.id -> {kind:"start"|"end", group:number}) */
+function buildStationRoleMap(st) {
+  const map = new Map();
+  if (!st) return map;
+  const used = new Set();
+  const pending = [];
+  for (const ch of (st.channels || [])) {
+    if (ch.type !== "lift") continue;
+    const r = String(ch.workRole || "");
+    const m = /^(start|end)(\d+)$/i.exec(r);
+    if (m) {
+      const g = parseInt(m[2], 10);
+      map.set(ch.id, { kind: m[1].toLowerCase(), group: g });
+      used.add(g);
+      continue;
+    }
+    if (r === "none" || r === "alarm") continue;
+    const kind = _legacyRoleKind(ch);
+    if (!kind) continue;
+    const im = /\.(?:start|end)(\d+)$/i.exec(ch.id || "");
+    if (im) {
+      const g = parseInt(im[1], 10);
+      map.set(ch.id, { kind, group: g });
+      used.add(g);
+    } else {
+      pending.push({ ch, kind, varKey: String(ch.var || ch.id || "") });
+    }
+  }
+  // 旧配置非编号分组：同 var 归同组，顺序分配最小未用正整数
+  const varGroup = new Map();
+  let nxt = 1;
+  for (const item of pending) {
+    if (!varGroup.has(item.varKey)) {
+      while (used.has(nxt)) nxt++;
+      varGroup.set(item.varKey, nxt);
+      used.add(nxt);
+    }
+    map.set(item.ch.id, { kind: item.kind, group: varGroup.get(item.varKey) });
+  }
+  return map;
+}
+const _roleMapCache = new WeakMap();
+function stationRoleMap(st) {
+  if (!st) return new Map();
+  let m = _roleMapCache.get(st);
+  if (!m) { m = buildStationRoleMap(st); _roleMapCache.set(st, m); }
+  return m;
+}
 
 /* 通道启用/禁用：disabled=true 时后台照常记录日志，前端不显示波形、不参与统计（缺省=启用） */
 function chDisabled(ch) { return !!(ch && ch.disabled); }
-
-/* 配对键：同站 startN 与 endN 按 id 后缀序号配对；其它按 var 配对（旧配置兼容） */
-function pairKeyOf(station, ch) {
-  const m = /\.(?:start|end)(\d+)$/i.exec(ch.id || "");
-  return m ? station + "#" + m[1] : station + "#v:" + ch.var;
-}
 
 function chanColor(ch) {
   if (ch.type === "sensor") return "#d29922";
@@ -605,7 +660,7 @@ function applyConfig(cfg) {
       ch.station = st.name;
       ch.color = chanColor(ch);
       S.channels.push(ch);
-      if (!S.data.has(ch.id)) S.data.set(ch.id, { ts: [], vs: [], base: 0 });
+      if (!S.data.has(ch.id)) S.data.set(ch.id, { ts: [], vs: [], base: 0, since: 0, ver: 0 });
     }
   }
   for (const n of Array.from(S.everSeen)) {
@@ -625,7 +680,7 @@ function applyConfig(cfg) {
     };
     rtCh.color = chanColor(rtCh);
     S.channels.push(rtCh);
-    if (!S.data.has(rtCh.id)) S.data.set(rtCh.id, { ts: [], vs: [], base: 0 });
+    if (!S.data.has(rtCh.id)) S.data.set(rtCh.id, { ts: [], vs: [], base: 0, since: 0, ver: 0 });
   }
   buildChips();
   buildRows();
@@ -658,13 +713,17 @@ function buildChips() {
   if (btn) btn.textContent = `站点筛选 (${S.visible.size}/${S.stations.length}) ▾`;
 }
 
-/* 气缸泳道缓存：同一 (站,var) 复用 lane 对象，让 buildTimeline 的缓存（开始计时/日产量/指标）生效 */
-function getCylLane(station, varName, up, dn) {
+/* 气缸泳道缓存：同一 (站, 组号) 复用 lane 对象（通道成员变化时重建），让 buildTimeline 的缓存（开始计时/日产量/指标）生效 */
+function getCylLane(station, group, ups, dns) {
   if (!S.cylCache) S.cylCache = new Map();
-  const key = station + "|" + varName;
+  const key = station + "|g" + group;
+  const sig = ups.map(c => c.id).join(",") + "|" + dns.map(c => c.id).join(",");
   let lane = S.cylCache.get(key);
-  if (!lane || lane.up !== up || lane.dn !== dn) {
-    lane = { kind: "cyl", station, var: varName, up, dn };
+  if (!lane || lane.sig !== sig) {
+    lane = {
+      kind: "cyl", station, group, ups: ups.slice(), dns: dns.slice(), sig,
+      var: (ups[0] && ups[0].var) || (dns[0] && dns[0].var) || "",
+    };
     S.cylCache.set(key, lane);
   }
   return lane;
@@ -675,49 +734,35 @@ function buildRows() {
   for (const st of S.stations) {
     if (!S.visible.has(st.name)) continue;
     const firstRowIdx = S.rows.length; // 站点名不占独立行：标在该站首个通道行的波形左侧
-    // 同一气缸 工作(startN) + 等待(endN) 通道合并为一条线（工作=1 / 等待=0），按 id 后缀配对
-    const liftGroups = new Map();
+    // 工作n / 等待n 同组的所有通道（可多个工作、多个等待）合并为一条轨 → 每组只占 1 行；
+    // 角色为「无」或非 lift 通道按单通道泳道单独显示
+    const rmap = stationRoleMap(st);
+    const groups = new Map(); // group -> {ups:[], dns:[]}
     for (const ch of S.channels) {
-      if (ch.station !== st.name || chDisabled(ch)) continue;
-      if (ch.type === "lift") {
-        const key = pairKeyOf(st.name, ch);
-        if (!liftGroups.has(key)) liftGroups.set(key, []);
-        liftGroups.get(key).push(ch);
-      }
+      if (ch.station !== st.name || chDisabled(ch) || ch.type !== "lift") continue;
+      const ri = rmap.get(ch.id);
+      if (!ri) continue;
+      let g = groups.get(ri.group);
+      if (!g) { g = { ups: [], dns: [] }; groups.set(ri.group, g); }
+      if (ri.kind === "start") g.ups.push(ch); else g.dns.push(ch);
     }
-    const doneKey = new Set();
+    const emitted = new Set();
     for (const ch of S.channels) {
       if (ch.station !== st.name || chDisabled(ch)) continue;
       if (ch.type === "worktime" || ch.type === "alarm") continue; // 运行时长 / 报警通道不在主图显示（日志照常记录）
       if (ch.type === "lift") {
-        const key = pairKeyOf(st.name, ch);
-        if (doneKey.has(key)) continue;
-        doneKey.add(key);
-        const grp = liftGroups.get(key) || [];
-        const up = grp.find(c => chWorkRole(c) === "start") || null;
-        const dn = grp.find(c => chWorkRole(c) === "end") || null;
-        if (up && dn) {
-          S.rows.push({ kind: "cyl", lane: getCylLane(st.name, key, up, dn), h: LANE_H });
-          // 同组里多余通道（角色为无或重复角色）仍按单通道泳道单独画
-          for (const c of grp) {
-            if (c !== up && c !== dn) {
-              S.rows.push({ kind: "chan", lane: { kind: "chan", station: st.name, ch: c }, h: LANE_H });
-            }
-          }
+        const ri = rmap.get(ch.id);
+        if (ri) {
+          if (emitted.has(ri.group)) continue;
+          emitted.add(ri.group);
+          const g = groups.get(ri.group) || { ups: [], dns: [] };
+          S.rows.push({ kind: "cyl", lane: getCylLane(st.name, ri.group, g.ups, g.dns), h: LANE_H });
           continue;
         }
-        // 只有单个信号（或没配工作/等待角色）→ 按单通道泳道画
-        for (const c of grp) {
-          S.rows.push({ kind: "chan", lane: { kind: "chan", station: st.name, ch: c }, h: LANE_H });
-        }
-        continue;
       }
       S.rows.push({ kind: "chan", lane: { kind: "chan", station: st.name, ch }, h: LANE_H });
     }
     for (let i = firstRowIdx; i < S.rows.length; i++) S.rows[i].station = st.name;
-    if (S.rows.length > firstRowIdx) {
-      S.rows[firstRowIdx].stationTag = st.name;
-    }
   }
 }
 
@@ -763,7 +808,7 @@ function layout() {
 /* ---------------- 事件存储 ---------------- */
 function addEvent(id, ts, v) {
   let d = S.data.get(id);
-  if (!d) { d = { ts: [], vs: [], base: 0 }; S.data.set(id, d); }
+  if (!d) { d = { ts: [], vs: [], base: 0, since: 0, ver: 0 }; S.data.set(id, d); }
   const n = d.ts.length;
   if (n === 0 || ts > d.ts[n - 1]) { d.ts.push(ts); d.vs.push(v); }
   else if (ts === d.ts[n - 1]) { d.vs[n - 1] = v; }
@@ -773,6 +818,10 @@ function addEvent(id, ts, v) {
     d.ts.splice(lo, 0, ts); d.vs.splice(lo, 0, v);
   }
   if (ts > S.lastTs) S.lastTs = ts;
+  // 当前状态起始时间 = 最后一条事件时间（供无跳变/基线状态计时用）
+  d.since = d.ts.length ? d.ts[d.ts.length - 1] : 0;
+  d.ver = (d.ver || 0) + 1;  // 数据版本：时间线/报警段/关灯区间等缓存统一按它失效（同毫秒替换也能感知）
+  S.dataEpoch++;
   S.dirty = true;
 }
 
@@ -799,15 +848,24 @@ function getMinCycleSec() {
 }
 
 /* ---------------- 休息时段（每日固定，如 10:30-10:35 / 15:30-15:35） ---------------- */
+/* 解析 "HH:MM"（也接受 "HH:MM:SS" 前缀）→ 当天分钟数；非法返回 null */
 function parseHM(str) {
-  const m = /^(\d{1,2}):(\d{2})$/.exec(String(str || "").trim());
+  const m = /^(\d{1,2}):(\d{2})/.exec(String(str || "").trim());
   if (!m) return null;
   const h = +m[1], mi = +m[2];
   if (h > 23 || mi > 59) return null;
   return h * 60 + mi;
 }
+/* 配置里的 "HH:MM" 值取分钟，缺失/非法时用默认值 */
+function parseHMOr(v, defMin) {
+  const r = parseHM(v);
+  return r === null ? defMin : r;
+}
+/* getBreakWindows 结果按 config.breaks 数组引用缓存（breakOverlapMs/restOverlapMs 高频调用） */
+let _breakWinCache = { arr: null, wins: [] };
 function getBreakWindows() {
   const arr = (S.cfg && Array.isArray(S.cfg.breaks)) ? S.cfg.breaks : DEFAULT_BREAKS;
+  if (_breakWinCache.arr === arr) return _breakWinCache.wins;
   const out = [];
   for (const b of arr) {
     let s = null, e = null;
@@ -819,6 +877,7 @@ function getBreakWindows() {
     }
     if (s !== null && e !== null && e > s) out.push({ sm: s, em: e });
   }
+  _breakWinCache = { arr, wins: out };
   return out;
 }
 /* [t0,t1] 与休息时段重叠的毫秒数（跨天数据按每日重复计算） */
@@ -846,7 +905,7 @@ function getWorkOffSpans() {
   const ch = S.channels.find(c => c.type === "worktime") || S.channels.find(c => c.member === "WorklampPB");
   if (!ch) return [];
   const d = S.data.get(ch.id);
-  const key = ch.id + ":" + (d ? d.ts.length : 0) + ":" + (d ? d.base : 0);
+  const key = ch.id + ":" + (d ? "v" + (d.ver || 0) : "-");
   if (_offSpansCache.key === key) return _offSpansCache.spans;
   const spans = [];
   if (d) {
@@ -950,29 +1009,38 @@ function breakSpansInView(t0, t1) {
   for (const sp of lightOffSpansInView(t0, t1)) out.push(sp);
   return out;
 }
-function mergeCylRaw(upD, dnD) {
-  // 按电平合并（未过滤）：up = 工作通道，dn = 等待通道。
-  // 工作 = 工作通道 TRUE 且 等待通道 FALSE → 1；等待通道 TRUE（不管工作通道是否为 TRUE）或 双 OFF → 0（等待）。
-  // 对两通道的全部跳变（上升+下降沿）与初始状态求 state = work && !wait，只输出真实状态变化；
-  // 同一毫秒的跳变合并后再求状态（等待优先）。
+function mergeCylRaw(upDs, dnDs) {
+  // 按电平合并一组通道（可多个工作 / 多个等待）：
+  // 工作 = 任一工作通道 TRUE；等待 = 任一等待通道 TRUE；
+  // 状态：工作 && !等待 → 1（工作）；等待通道 TRUE（不管工作通道是否为 TRUE）或双 OFF → 0（等待，等待优先）。
+  // 对全部通道的全部跳变（上升+下降沿）与初始状态求 state，只输出真实状态变化；同一毫秒的跳变合并后再求状态。
+  const ups = (Array.isArray(upDs) ? upDs : (upDs ? [upDs] : [])).filter(Boolean);
+  const dns = (Array.isArray(dnDs) ? dnDs : (dnDs ? [dnDs] : [])).filter(Boolean);
   const evs = [];
-  const upTs = upD ? upD.ts : [], upVs = upD ? upD.vs : [];
-  const dnTs = dnD ? dnD.ts : [], dnVs = dnD ? dnD.vs : [];
-  for (let i = 0; i < upTs.length; i++) evs.push([upTs[i], 0, upVs[i] ? 1 : 0]);
-  for (let j = 0; j < dnTs.length; j++) evs.push([dnTs[j], 1, dnVs[j] ? 1 : 0]);
+  for (let i = 0; i < ups.length; i++) {
+    const d = ups[i];
+    for (let k = 0; k < d.ts.length; k++) evs.push([d.ts[k], 0, i, d.vs[k] ? 1 : 0]);
+  }
+  for (let j = 0; j < dns.length; j++) {
+    const d = dns[j];
+    for (let k = 0; k < d.ts.length; k++) evs.push([d.ts[k], 1, j, d.vs[k] ? 1 : 0]);
+  }
   evs.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
-  let w = (upD && upD.base) ? 1 : 0;
-  let q = (dnD && dnD.base) ? 1 : 0;
-  let st = (w && !q) ? 1 : 0;
+  const w = ups.map(d => d.base ? 1 : 0);
+  const q = dns.map(d => d.base ? 1 : 0);
+  const anyW = () => w.some(x => x === 1);
+  const anyQ = () => q.some(x => x === 1);
+  let st = (anyW() && !anyQ()) ? 1 : 0;
   const ts = [], vs = [];
   let k = 0;
   while (k < evs.length) {
     const t = evs[k][0];
     while (k < evs.length && evs[k][0] === t) {
-      if (evs[k][1] === 0) w = evs[k][2]; else q = evs[k][2];
+      const e = evs[k];
+      if (e[1] === 0) w[e[2]] = e[3]; else q[e[2]] = e[3];
       k++;
     }
-    const ns = (w && !q) ? 1 : 0;
+    const ns = (anyW() && !anyQ()) ? 1 : 0;
     if (ns !== st) { ts.push(t); vs.push(ns); st = ns; }
   }
   return { ts, vs };
@@ -981,7 +1049,7 @@ function buildTimeline(lane) {
   if (lane.kind === "chan") {
     const ch = lane.ch;
     const d = S.data.get(ch.id);
-    const key = d ? d.ts.length + ":" + d.base : "-";
+    const key = d ? "v" + (d.ver || 0) : "-";
     if (lane._tl && lane._tlKey === key) return lane._tl;
     const tl = { ts: d ? d.ts : [], vs: d ? d.vs : [], base: d ? d.base : 0, cts: [], cvs: [] };
     if (d) {
@@ -998,14 +1066,15 @@ function buildTimeline(lane) {
     lane._tl = tl; lane._tlKey = key;
     return tl;
   }
-  const upD = lane.up ? S.data.get(lane.up.id) : null;
-  const dnD = lane.dn ? S.data.get(lane.dn.id) : null;
+  const upDs = (lane.ups || []).map(c => S.data.get(c.id));
+  const dnDs = (lane.dns || []).map(c => S.data.get(c.id));
   const minSec = getMinCycleSec();
-  const key = (upD ? upD.ts.length + ":" + upD.base : "-") + "|" + (dnD ? dnD.ts.length + ":" + dnD.base : "-") + "|" + minSec;
+  const sigOf = arr => arr.map(d => d ? "v" + (d.ver || 0) : "-").join(",");
+  const key = sigOf(upDs) + "|" + sigOf(dnDs) + "|" + minSec;
   if (lane._tl && lane._tlKey === key) return lane._tl;
 
-  // 1) 按电平合并事件（工作通道 TRUE 且 等待通道 FALSE → 1；否则 0）
-  const raw = mergeCylRaw(upD, dnD);
+  // 1) 按电平合并事件（任一工作通道 TRUE 且 任一等待通道 FALSE → 1；否则 0，等待优先）
+  const raw = mergeCylRaw(upDs, dnDs);
   const mts = raw.ts, mvs = raw.vs;
 
   // 2) 显示层过滤：丢弃异常短周期（开始→结束 < minSec，或 上一次结束→本次开始 < minSec）
@@ -1037,7 +1106,9 @@ function buildTimeline(lane) {
   if (pendingRise !== null) { ts.push(pendingRise); vs.push(1); }
 
   // 3) 去掉与当前状态相同的冗余跳变（例如起点状态已是 0、又来一条 0），避免出现"无跳变的时间标签"
-  const baseV = (upD && upD.base && !(dnD && dnD.base)) ? 1 : 0;
+  const upBase = upDs.some(d => d && d.base) ? 1 : 0;
+  const dnBase = dnDs.some(d => d && d.base) ? 1 : 0;
+  const baseV = (upBase && !dnBase) ? 1 : 0;
   const fts = [], fvs = [];
   let stv = baseV;
   for (let k = 0; k < ts.length; k++) {
@@ -1054,7 +1125,9 @@ function buildTimeline(lane) {
 
 function laneTitle(lane) {
   if (lane.kind === "cyl") {
-    return (lane.up && lane.up.label) || (lane.dn && lane.dn.label) || lane.var;
+    const all = [].concat(lane.ups || [], lane.dns || []);
+    const hit = all.find(c => c && c.label);
+    return hit ? hit.label : (lane.var || (all[0] && (all[0].var || all[0].id)) || "");
   }
   return lane.ch.label || lane.ch.id;
 }
@@ -1302,7 +1375,20 @@ function drawCtTimeline(ctx, lane, tl, laneY) {
   }
 }
 
-function drawLaneRow(ctx, lane, y, stationTag) {
+/* 泳道当前状态的起始时刻：优先取时间线里该状态的最后一次跳变；没有跳变（直接由启动基线/当前状态得到）时
+   取组内各通道状态起始时间 since 的最大值（= 最晚确立该状态的时刻，后端基线读到时刻或最后一条事件时间） */
+function laneSinceMs(lane) {
+  const chs = lane.kind === "cyl" ? [].concat(lane.ups || [], lane.dns || []) : [lane.ch];
+  let mx = 0;
+  for (const c of chs) {
+    if (!c) continue;
+    const d = S.data.get(c.id);
+    if (d && d.since > mx) mx = d.since;
+  }
+  return mx || Date.now();
+}
+
+function drawLaneRow(ctx, lane, y) {
   // 分隔线
   ctx.strokeStyle = P.laneBorder;
   ctx.lineWidth = 1;
@@ -1370,25 +1456,21 @@ function drawLaneRow(ctx, lane, y, stationTag) {
       const want = v ? 1 : 0;
       let k = tl.ts.length - 1;
       while (k >= 0 && tl.vs[k] !== want) k--;
-      if (k < 0) {
-        // 无计时数据可画
-      } else {
-        const now = Date.now();
-        const elapsed = Math.max(0, now - tl.ts[k] - restOverlapMs(tl.ts[k], now)) / 1000;
-        valStr = fmtClock(elapsed);
-        prefix = v ? "已工作" : "已等待";
-        tcol = v ? P.timer : P.dn;
-      }
+      // 无跳变（纯基线/当前状态）时用 since 锚点，保证刚启动也有计时
+      const since = (k >= 0) ? tl.ts[k] : laneSinceMs(lane);
+      const now = Date.now();
+      const elapsed = Math.max(0, now - since - restOverlapMs(since, now)) / 1000;
+      valStr = fmtClock(elapsed);
+      prefix = v ? "已工作" : "已等待";
+      tcol = v ? P.timer : P.dn;
     }
-    if (valStr !== undefined) {
-      ctx.textAlign = "right";
-      ctx.font = "11px Consolas, monospace";
-      ctx.fillStyle = tcol;
-      ctx.fillText(valStr, timerR, y + LANE_H / 2 + 1);
-      const vw = ctx.measureText(valStr).width;
-      ctx.font = "10px 'Microsoft YaHei', sans-serif";
-      ctx.fillText(prefix, timerR - vw - 4, y + LANE_H / 2 + 1);
-    }
+    ctx.textAlign = "right";
+    ctx.font = "11px Consolas, monospace";
+    ctx.fillStyle = tcol;
+    ctx.fillText(valStr, timerR, y + LANE_H / 2 + 1);
+    const vw = ctx.measureText(valStr).width;
+    ctx.font = "10px 'Microsoft YaHei', sans-serif";
+    ctx.fillText(prefix, timerR - vw - 4, y + LANE_H / 2 + 1);
   }
 
   // 左列：当前状态徽标（气缸合并轨：工作 / 等待；属性为无/单通道泳道：TRUE / FALSE）
@@ -1420,16 +1502,19 @@ function drawLaneRow(ctx, lane, y, stationTag) {
   // 站点名已显示在设备栏最左侧，此处不再在波形区画站名
 }
 
-/* 站点报警区间（多个报警取并集）：[开始, 结束或 Infinity(报警中持续到当前)]，按数据长度缓存 */
+/* 报警通道数据版本键（数据变化即失效；站点报警阴影/标签缓存共用） */
+function alarmCacheKey(chs) {
+  return chs.length + ":" + chs.map(c => {
+    const d = S.data.get(c.id);
+    return d ? "v" + (d.ver || 0) : "-";
+  }).join(",");
+}
+/* 站点报警区间（多个报警取并集）：[开始, 结束或 Infinity(报警中持续到当前)]，按数据版本缓存 */
 let _alarmSpanCache = {};
 function alarmIntervalsForStation(stName) {
   const chs = S.channels.filter(c => c.station === stName && c.type === "alarm" && !chDisabled(c));
   if (!chs.length) return [];
-  let key = chs.length + ":";
-  for (const c of chs) {
-    const d = S.data.get(c.id);
-    key += (d ? d.ts.length + ":" + d.base : "-") + ",";
-  }
+  const key = alarmCacheKey(chs);
   const cached = _alarmSpanCache[stName];
   if (cached && cached.key === key) return cached.spans;
   const raw = [];
@@ -1438,7 +1523,9 @@ function alarmIntervalsForStation(stName) {
     if (!d) continue;
     const ts = d.ts, vs = d.vs;
     let st = d.base ? 1 : 0;
-    let onStart = (st === 1) ? (ts.length ? ts[0] : Date.now()) : null;
+    // 启动即在报警（基线=1）且无事件 → 起点取服务端下发的 since；有事件时首条必是下降沿，
+    // 之前那段起点未知的初始段不计（避免零长度/倒序区间，与 channelAlarmSpans / 导出同口径）
+    let onStart = (st === 1 && ts.length === 0) ? (d.since || Date.now()) : null;
     for (let k = 0; k < ts.length; k++) {
       const v = vs[k] ? 1 : 0;
       if (v === st) continue;
@@ -1470,16 +1557,12 @@ function currentAlarmStart(stName) {
   return last[1] === Infinity ? last[0] : null;
 }
 
-/* 站点报警标签区间（逐个报警通道：开始→结束或 Infinity），按数据长度缓存 */
+/* 站点报警标签区间（逐个报警通道：开始→结束或 Infinity），按数据版本缓存 */
 let _alarmLabelCache = {};
 function alarmLabelSpansForStation(stName) {
   const chs = S.channels.filter(c => c.station === stName && c.type === "alarm" && !chDisabled(c));
   if (!chs.length) return [];
-  let key = chs.length + ":";
-  for (const c of chs) {
-    const d = S.data.get(c.id);
-    key += (d ? d.ts.length + ":" + d.base : "-") + ",";
-  }
+  const key = alarmCacheKey(chs);
   const cached = _alarmLabelCache[stName];
   if (cached && cached.key === key) return cached.spans;
   const spans = [];
@@ -1488,7 +1571,7 @@ function alarmLabelSpansForStation(stName) {
     if (!d) continue;
     const ts = d.ts, vs = d.vs;
     let st = d.base ? 1 : 0;
-    let onStart = (st === 1) ? (ts.length ? ts[0] : Date.now()) : null;
+    let onStart = (st === 1 && ts.length === 0) ? (d.since || Date.now()) : null;
     for (let k = 0; k < ts.length; k++) {
       const v = vs[k] ? 1 : 0;
       if (v === st) continue;
@@ -1566,7 +1649,7 @@ function paintWave(ctx, dpr) {
 
   let y = 0;
   for (const row of S.rows) {
-    drawLaneRow(ctx, row.lane, y, row.stationTag);
+    drawLaneRow(ctx, row.lane, y);
     y += row.h;
   }
   // 站号合并单元格：多行站点（F/L 等）左侧窄带合并为整块显示站号，站顶部画贯穿分隔线
@@ -1756,7 +1839,6 @@ function exportFullImage(mode, widthMul, dateKey) {
     const wMul = Math.max(1, Math.min(3, Math.round(Number(widthMul) || 1)));
     const W = Math.round(S.canvasW * wMul), H = S.totalH;
     const now = new Date();
-    const pad2 = (n) => String(n).padStart(2, "0");
     const dk = dateKey || todayKey();
     const nowTxt = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())} `
       + `${pad2(now.getHours())}:${pad2(now.getMinutes())}:${pad2(now.getSeconds())}`;
@@ -2055,8 +2137,7 @@ function openLabelEditor(row, rowY) {
     if (commit && v && v !== laneTitle(lane)) {
       const applyRename = () => {
         if (lane.kind === "cyl") {
-          if (lane.up) lane.up.label = v;
-          if (lane.dn) lane.dn.label = v;
+          for (const c of [].concat(lane.ups || [], lane.dns || [])) c.label = v;
         } else {
           lane.ch.label = v;
           if (lane.ch.type === "lift") {
@@ -2139,8 +2220,9 @@ function pointsSummary(points) {
   return { count: points.length, mean: sum / points.length, max: mx, min: mn };
 }
 function fmtS(v) { return (v === null || v === undefined) ? "—" : Number(v).toFixed(2); }
+const ESC_MAP = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
 function escapeHtml(s) {
-  return String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  return String(s).replace(/[&<>"']/g, c => ESC_MAP[c]);
 }
 
 /* ---------------- 统计日期（按天筛选：默认仅今天，可多选） ---------------- */
@@ -2155,13 +2237,19 @@ function dayBoundsOf(key) {
   const e = new Date(p[0], p[1] - 1, p[2] + 1, 0, 0, 0, 0).getTime();
   return [s, e];
 }
+let _dateKeysCache = { key: "", keys: [] };
 function availableDateKeys() {
+  // 按"数据版本 + 今天日期"缓存：原来每次调用都遍历全部通道的全部事件（统计菜单/导出弹窗高频调用）
+  const key = todayKey() + ":" + (S.dataEpoch || 0);
+  if (_dateKeysCache.key === key) return _dateKeysCache.keys;
   const set = new Set([todayKey()]);
   for (const d of S.data.values()) {
     if (!d || !d.ts) continue;
     for (const t of d.ts) set.add(dateKeyOf(t));
   }
-  return Array.from(set).sort().reverse();
+  const keys = Array.from(set).sort().reverse();
+  _dateKeysCache = { key, keys };
+  return keys;
 }
 function selectedDateSet() {
   if (!(S._statsDates instanceof Set)) S._statsDates = new Set([todayKey()]);
@@ -2175,27 +2263,27 @@ function computeCycleStats(dates) {
   const minSec = (S.cfg && S.cfg.stats && typeof S.cfg.stats.minCycleSec === "number") ? S.cfg.stats.minCycleSec : 2;
   let ignoredTotal = 0;
   for (const st of S.stations) {
-    const groups = new Map(); // pairKey -> {up, dn, label, key}
+    const groups = new Map(); // groupNo -> {ups:[], dns:[], label, key, gno}
+    const rmap = stationRoleMap(st);
     for (const ch of S.channels) {
       if (ch.station !== st.name || ch.type !== "lift" || chDisabled(ch)) continue;
-      const key = pairKeyOf(st.name, ch);
-      let g = groups.get(key);
-      if (!g) { g = { up: null, dn: null, label: ch.label || ch.var, key }; groups.set(key, g); }
-      const role = chWorkRole(ch);
-      if (role === "start") g.up = ch;
-      else if (role === "end") g.dn = ch;
+      const ri = rmap.get(ch.id);
+      if (!ri) continue;
+      let g = groups.get(ri.group);
+      if (!g) { g = { ups: [], dns: [], label: "", key: st.name + "#g" + ri.group, gno: ri.group }; groups.set(ri.group, g); }
+      if (ri.kind === "start") g.ups.push(ch); else g.dns.push(ch);
       if (!g.label && ch.label) g.label = ch.label;
     }
+    const ordered = Array.from(groups.values()).sort((a, b) => a.gno - b.gno);
     const series = [];
     const allPts = [];
     const allWaitPts = [];
     let stIgnored = 0;
     let idx = 0;
-    for (const g of groups.values()) {
+    for (const g of ordered) {
       idx++;
-      if (!g.up || !g.dn) continue;
       // 统计用原始合并时间线（自己做过滤并统计忽略次数，不能用显示层已过滤的时间线）
-      const raw = mergeCylRaw(S.data.get(g.up.id), S.data.get(g.dn.id));
+      const raw = mergeCylRaw(g.ups.map(c => S.data.get(c.id)), g.dns.map(c => S.data.get(c.id)));
       const points = [];
       const waitPoints = [];
       let ignored = 0;
@@ -2232,7 +2320,8 @@ function computeCycleStats(dates) {
       for (const p of points) allPts.push(p);
       for (const p of waitPoints) allWaitPts.push(p);
       series.push({
-        label: g.label || (g.up && (g.up.label || g.up.id)) || ("通道" + idx),
+        label: g.label || (g.ups[0] && (g.ups[0].label || g.ups[0].id)) ||
+          (g.dns[0] && (g.dns[0].label || g.dns[0].id)) || ("通道" + idx),
         color: palette[(idx - 1) % palette.length],
         points,
         waitPoints,
@@ -2261,19 +2350,18 @@ function computeLineMetrics(dayStartMs, dayEndMs) {
   const res = {};
   for (const st of S.stations) {
     const groups = new Map();
+    const rmap = stationRoleMap(st);
     for (const ch of S.channels) {
       if (ch.station !== st.name || ch.type !== "lift" || chDisabled(ch)) continue;
-      const key = pairKeyOf(st.name, ch);
-      let g = groups.get(key);
-      if (!g) { g = { up: null, dn: null, key }; groups.set(key, g); }
-      const role = chWorkRole(ch);
-      if (role === "start") g.up = ch;
-      else if (role === "end") g.dn = ch;
+      const ri = rmap.get(ch.id);
+      if (!ri) continue;
+      let g = groups.get(ri.group);
+      if (!g) { g = { ups: [], dns: [], gno: ri.group }; groups.set(ri.group, g); }
+      if (ri.kind === "start") g.ups.push(ch); else g.dns.push(ch);
     }
     let maxOut = 0, durSum = 0, durCnt = 0;
     for (const g of groups.values()) {
-      if (!g.up || !g.dn) continue;
-      const tl = buildTimeline(getCylLane(st.name, g.key, g.up, g.dn));
+      const tl = buildTimeline(getCylLane(st.name, g.gno, g.ups, g.dns));
       let dc = 0;
       let rise = null;
       for (let k = 0; k < tl.ts.length; k++) {
@@ -2338,32 +2426,29 @@ function updateLineMetrics() {
 let alarmPopupPinned = false;
 let alarmPopupHideTimer = null;
 
-/* 报警通道当前是否处于报警中：返回报警开始时间（毫秒），基线已为 1 且无事件时返回 null（起始时间未知）；未报警返回 undefined */
+/* 报警通道当前是否处于报警中：返回报警开始时间（毫秒）；未报警返回 undefined。
+   只看末尾事件即可判断当前状态；基线已为 1 且无事件时用服务端下发的 since（基线读到时刻）作起点，
+   都没有才返回 null（持续中）。启动即报警且有事件时，首条事件前的初始残段不计（口径同 alarmIntervalsForStation） */
 function channelAlarmActiveSince(ch) {
   const d = S.data.get(ch.id);
   if (!d) return undefined;
   const ts = d.ts, vs = d.vs;
-  let st = d.base ? 1 : 0;
-  let onStart = st === 1 ? (ts.length ? ts[0] : null) : null;
-  for (let k = 0; k < vs.length; k++) {
-    const v = vs[k] ? 1 : 0;
-    if (v === st) continue;
-    if (v === 1) onStart = ts[k];
-    else onStart = null;
-    st = v;
-  }
-  return st === 1 ? onStart : undefined;
+  const n = vs.length;
+  const cur = n ? (vs[n - 1] ? 1 : 0) : (d.base ? 1 : 0);
+  if (cur !== 1) return undefined;
+  // 当前连续报警段的起点 = 尾部连续 1 之前的那条跳变时间（无则看基线/since）
+  let k = n - 1;
+  while (k >= 0 && vs[k]) k--;
+  return k >= 0 ? ts[k + 1] : (ts.length ? ts[0] : (d.since || null));
 }
 
 function activeAlarmsList() {
   const out = [];
-  for (const st of S.stations) {
-    for (const c of S.channels) {
-      if (c.station !== st.name || c.type !== "alarm" || chDisabled(c)) continue;
-      const since = channelAlarmActiveSince(c);
-      if (since === undefined) continue;
-      out.push({ station: st.name, label: c.label || c.var, var: c.var, since });
-    }
+  for (const c of S.channels) {
+    if (c.type !== "alarm" || chDisabled(c)) continue;
+    const since = channelAlarmActiveSince(c);
+    if (since === undefined) continue;
+    out.push({ station: c.station, label: c.label || c.var, var: c.var, since });
   }
   return out;
 }
@@ -2478,16 +2563,8 @@ function computeWorkSecondsForDay(dateKey, wantHourly) {
   if (!workCh) return null;
   const tl = buildTimeline({ kind: "chan", station: workCh.station, ch: workCh });
   const lineCfg = (S.cfg && S.cfg.line) || {};
-  const parseHMStr = v => {
-    const m = /^(\d{1,2}):(\d{2})/.exec(String(v || "").trim());
-    if (!m) return null;
-    const h = +m[1], mi = +m[2];
-    return (h <= 23 && mi <= 59) ? h * 60 + mi : null;
-  };
-  const sm = parseHMStr(lineCfg.startTime || lineCfg.dayStart);
-  const em = parseHMStr(lineCfg.endTime);
-  const startMin = (sm === null) ? 8 * 60 + 30 : sm;     // 默认 08:30
-  const endMin = (em === null) ? 20 * 60 : em;           // 默认 20:00
+  const startMin = parseHMOr(lineCfg.startTime || lineCfg.dayStart, 8 * 60 + 30); // 默认 08:30
+  const endMin = parseHMOr(lineCfg.endTime, 20 * 60);                             // 默认 20:00
   const [dStart, dEnd] = dayBoundsOf(dateKey || todayKey());
   const ds = dStart + startMin * 60000;
   const de = dStart + endMin * 60000;
@@ -2566,14 +2643,8 @@ function paintStatsChart(ctx, W, H, series, noDataText) {
 
   // ---- 横轴：按天分块压缩（每天从上班时间起展开到当天最后一点；夜间空档折叠；天与天之间有分隔线 + 日期）----
   const lineCfg = (S.cfg && S.cfg.line) || {};
-  const parseHM2 = (v, def) => {
-    const m = /^(\d{1,2}):(\d{2})/.exec(String(v || ""));
-    if (!m) return def;
-    const h = +m[1], mi = +m[2];
-    return (h <= 23 && mi <= 59) ? h * 60 + mi : def;
-  };
-  const wsMin = parseHM2(lineCfg.startTime || lineCfg.dayStart, 8 * 60 + 30);
-  const weMin = parseHM2(lineCfg.endTime, 20 * 60);
+  const wsMin = parseHMOr(lineCfg.startTime || lineCfg.dayStart, 8 * 60 + 30);
+  const weMin = parseHMOr(lineCfg.endTime, 20 * 60);
   const dayInfo = new Map();
   for (const p of all) {
     const d = new Date(p.t);
@@ -2596,7 +2667,7 @@ function paintStatsChart(ctx, W, H, series, noDataText) {
     const we = info.dayStart + weMin * 60000;
     const bs = Math.min(ws, info.minT);
     // 块终点：未到下班→到当天最后一点；有加班（超过下班）→包含到最后一点
-    const be = Math.max(info.maxT, ws);
+    let be = Math.max(info.maxT, ws);
     if (be <= bs) be = bs + 60000;
     blocks.push({ key: info.key, label: info.key.slice(5), bs, be, c0: cAcc, c1: cAcc + (be - bs) });
     cAcc += (be - bs);
@@ -2749,7 +2820,9 @@ function channelAlarmSpans(ch) {
   if (!d) return { spans, active: false };
   const ts = d.ts, vs = d.vs;
   let st = d.base ? 1 : 0;
-  let onStart = st === 1 ? (ts.length ? ts[0] : Date.now()) : null;
+  // 启动即报警（基线=1）且无事件 → 起点用 since（基线读到时刻）或当前时刻；
+  // 有事件时首条必是下降沿，之前那段起点未知的初始段不计（避免 (t0,t0) 零长度幽灵段）
+  let onStart = (st === 1 && ts.length === 0) ? (d.since || Date.now()) : null;
   let triggered = false;
   for (let k = 0; k < ts.length; k++) {
     const v = vs[k] ? 1 : 0;
@@ -2766,17 +2839,87 @@ function channelAlarmSpans(ch) {
   return { spans, active: st === 1 };
 }
 
-/* 报警统计（按所选统计日期过滤）：触发次数（0→1 上升沿）、累计时长（与所选日期重叠部分）、最近触发时间 */
-function channelAlarmStats(ch, dateSet) {
+/* 报警统计的「工作时间」= 上班~下班时段 ∩ 运行时长统计信号（worktime）为 TRUE 的时段。
+   以下返回给定时间范围内的工作时段区间 [{s,e}]；未配置运行时长信号时退化为整个上班~下班窗口。 */
+function getWorktimeChannel() {
+  return S.channels.find(c => c.type === "worktime") || S.channels.find(c => c.member === "WorklampPB");
+}
+let _worktimeSpansCache = { key: "", spans: null };  // 按运行时长通道数据版本缓存（全天/每小时统计高频调用）
+function worktimeTrueSpans() {
+  const ch = getWorktimeChannel();
+  if (!ch) return null; // 无运行时长信号 → 回退上班~下班窗口
+  const d = S.data.get(ch.id);
+  if (!d) return [];
+  const key = ch.id + ":" + (d.ver || 0);
+  if (_worktimeSpansCache.key === key) return _worktimeSpansCache.spans;
+  const spans = [];
+  let st = d.base ? 1 : 0;
+  let start = st === 1 ? -Infinity : null;
+  for (let k = 0; k < d.ts.length; k++) {
+    const v = d.vs[k] ? 1 : 0;
+    if (v === st) continue;
+    if (st === 1 && v === 0) { spans.push([start, d.ts[k]]); start = null; }
+    else if (st === 0 && v === 1) start = d.ts[k];
+    st = v;
+  }
+  if (st === 1) spans.push([start, Infinity]);
+  _worktimeSpansCache = { key, spans };
+  return spans;
+}
+function getLineWindowMinutes() {
+  const lineCfg = (S.cfg && S.cfg.line) || {};
+  return {
+    sm: parseHMOr(lineCfg.startTime || lineCfg.dayStart, 8 * 60 + 30),
+    em: parseHMOr(lineCfg.endTime, 20 * 60),
+  };
+}
+function workSegmentsIn(a, b) {
+  if (!(b > a)) return [];
+  const { sm, em } = getLineWindowMinutes();
+  const wt = worktimeTrueSpans();
+  const out = [];
+  const d0 = new Date(a); d0.setHours(0, 0, 0, 0);
+  for (let day = d0.getTime(); day < b; day += 86400000) {
+    const ws = Math.max(a, day + sm * 60000);
+    const we = Math.min(b, day + em * 60000);
+    if (we <= ws) continue;
+    if (wt === null) { out.push([ws, we]); continue; }
+    for (const [ts, te] of wt) {
+      const s = Math.max(ws, ts), e = Math.min(we, te);
+      if (e > s) out.push([s, e]);
+    }
+  }
+  return out;
+}
+function overlapWithSegs(segs, a, b) {
+  if (!(b > a)) return 0;
+  let tot = 0;
+  for (const [s, e] of segs) {
+    const x = Math.max(a, s), y = Math.min(b, e);
+    if (y > x) tot += y - x;
+  }
+  return tot;
+}
+function pointInSegs(segs, t) { return overlapWithSegs(segs, t, t + 1) > 0; }
+
+/* 所选日期内的工作时间区间（上班~下班 ∩ 运行时长信号 TRUE），各报警通道共用一份 */
+function workSegsForDates(dateSet) {
+  const segs = [];
+  for (const k of dateSet) {
+    const [a, b] = dayBoundsOf(k);
+    for (const sg of workSegmentsIn(a, b)) segs.push(sg);
+  }
+  return segs;
+}
+/* 报警统计（按所选统计日期过滤，仅统计工作时间）：触发次数（工作时间内的 0→1 上升沿）、
+   累计时长（与所选日期工作时间重叠部分）、最近触发时间（工作时间内的最后一次触发） */
+function channelAlarmStats(ch, dateSet, segsArg) {
   const { spans, active } = channelAlarmSpans(ch);
-  const dayRanges = Array.from(dateSet).map(k => dayBoundsOf(k));
+  const segs = segsArg || workSegsForDates(dateSet);
   let count = 0, durMs = 0, lastTrig = null;
   for (const sp of spans) {
-    for (const [a, b] of dayRanges) {
-      const s = Math.max(sp.s, a), e = Math.min(sp.e, b);
-      if (e > s) durMs += e - s;
-    }
-    if (sp.triggered && dateSet.has(dateKeyOf(sp.s))) {
+    durMs += overlapWithSegs(segs, sp.s, sp.e);
+    if (sp.triggered && dateSet.has(dateKeyOf(sp.s)) && pointInSegs(segs, sp.s)) {
       count++;
       if (lastTrig === null || sp.s > lastTrig) lastTrig = sp.s;
     }
@@ -2786,6 +2929,7 @@ function channelAlarmStats(ch, dateSet) {
 function computeAlarmStats(dates) {
   const dateSet = dates || selectedDateSet();
   const todaySel = dateSet.has(todayKey());
+  const segs = workSegsForDates(dateSet);  // 工作时段只算一次，所有报警通道共用
   const perCh = [];
   const perStation = [];
   let totalCount = 0, activeCount = 0;
@@ -2794,7 +2938,7 @@ function computeAlarmStats(dates) {
     if (!chs.length) continue;
     let stCount = 0, stDurMs = 0, stActive = 0;
     for (const ch of chs) {
-      const s = channelAlarmStats(ch, dateSet);
+      const s = channelAlarmStats(ch, dateSet, segs);
       stCount += s.count;
       stDurMs += s.durMs;
       if (s.active && todaySel) { stActive++; activeCount++; }
@@ -2831,14 +2975,16 @@ function computeAlarmHourly(dates) {
     const hours = [];
     for (let h = 0; h < 24; h++) {
       const a = ds + h * 3600000, b = a + 3600000;
+      const hSegs = workSegmentsIn(a, b);   // 该小时内的工作时段（上班~下班 ∩ 运行时长信号 TRUE）
+      if (!hSegs.length) continue;
       let count = 0, durMs = 0;
       const perSt = new Map();
       for (const item of chs) {
         let c = 0, d = 0;
         for (const sp of item.spans) {
-          if (sp.triggered && sp.s >= a && sp.s < b) c++;
-          const ov = Math.min(sp.e, b) - Math.max(sp.s, a);
-          if (ov > 0) d += ov;
+          if (sp.triggered && sp.s >= a && sp.s < b && pointInSegs(hSegs, sp.s)) c++;
+          const ova = Math.max(sp.s, a), ovb = Math.min(sp.e, b);
+          if (ovb > ova) d += overlapWithSegs(hSegs, ova, ovb);
         }
         if (c > 0 || d > 0) {
           count += c; durMs += d;
@@ -2874,8 +3020,8 @@ function fmtDT(ms) {
   const d = new Date(ms);
   return pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()) + " " + fmtHMS(ms);
 }
-function renderAlarmStats(body) {
-  const s = computeAlarmStats();
+function renderAlarmStats(body, pre, preHourly) {
+  const s = pre || computeAlarmStats();
   const wrap1 = document.createElement("div");
   wrap1.className = "stchart";
   const stRows = s.perStation.map((x, i) =>
@@ -2888,7 +3034,7 @@ function renderAlarmStats(body) {
   // 按小时报警：逐天列出有报警的小时；点左侧小三角纵向展开该小时各站报警明细（左列站点 / 右列该站报警明细）
   const wrapH = document.createElement("div");
   wrapH.className = "stchart";
-  const hd = computeAlarmHourly();
+  const hd = preHourly || computeAlarmHourly();
   let hHtml = '<div style="font-weight:600;margin-bottom:4px;">按小时报警（点击 ▸ 展开该小时各站报警明细）</div>';
   for (const day of hd.days) {
     hHtml += `<div style="font-size:12px;color:var(--muted);margin:6px 0 2px;">${escapeHtml(day.date)}</div>`;
@@ -2949,19 +3095,18 @@ function computeStationCompletions() {
   const res = {};
   for (const st of S.stations) {
     const groups = new Map();
+    const rmap = stationRoleMap(st);
     for (const ch of S.channels) {
       if (ch.station !== st.name || ch.type !== "lift" || chDisabled(ch)) continue;
-      const key = pairKeyOf(st.name, ch);
-      let g = groups.get(key);
-      if (!g) { g = { up: null, dn: null, key }; groups.set(key, g); }
-      const role = chWorkRole(ch);
-      if (role === "start") g.up = ch;
-      else if (role === "end") g.dn = ch;
+      const ri = rmap.get(ch.id);
+      if (!ri) continue;
+      let g = groups.get(ri.group);
+      if (!g) { g = { ups: [], dns: [], gno: ri.group }; groups.set(ri.group, g); }
+      if (ri.kind === "start") g.ups.push(ch); else g.dns.push(ch);
     }
     const cylLists = [];
     for (const g of groups.values()) {
-      if (!g.up || !g.dn) continue;
-      const tl = buildTimeline(getCylLane(st.name, g.key, g.up, g.dn));
+      const tl = buildTimeline(getCylLane(st.name, g.gno, g.ups, g.dns));
       const falls = [];
       let rise = null;
       for (let k = 0; k < tl.ts.length; k++) {
@@ -3049,8 +3194,8 @@ function computeWorkSecondsPerDay(dateKey) {
   return computeWorkSecondsForDay(dateKey, true);
 }
 
-function renderHourlyOee(body) {
-  const s = computeHourlyOee();
+function renderHourlyOee(body, pre) {
+  const s = pre || computeHourlyOee();
   if (!s.days.length || !s.workSec) {
     const d = document.createElement("div");
     d.className = "stchart";
@@ -3083,17 +3228,17 @@ function statsDateLabel() {
   return arr.length ? arr.join("、") : "未选择日期";
 }
 
-function renderStatsTop(meta) {
+function renderStatsTop(meta, pre) {
   const el = document.getElementById("statsTop");
   if (statsMode() === "alarm") {
-    const s = computeAlarmStats();
+    const s = (pre && pre.alarm) || computeAlarmStats();
     el.innerHTML = `<span class="muted">报警统计（${escapeHtml(statsDateLabel())}）</span>` +
       `<span class="topitem">总触发次数 <b>${s.totalCount}</b></span>` +
       `<span class="topitem">当前报警中 <b style="color:#f85149">${s.activeCount}</b> 个</span>`;
     return;
   }
   if (statsMode() === "oee") {
-    const s = computeHourlyOee();
+    const s = (pre && pre.oee) || computeHourlyOee();
     const workTxt = s.workSec === null ? "--" : fmtDuration(s.workSec);
     const oeeTxt = s.overall === null ? "--" : s.overall.toFixed(1) + "%";
     el.innerHTML = `<span class="muted">按小时 OEE（${escapeHtml(statsDateLabel())}）</span>` +
@@ -3145,10 +3290,14 @@ function renderStatsCharts() {
   document.getElementById("tabWait").classList.toggle("on", mode === "wait");
   document.getElementById("tabOee").classList.toggle("on", mode === "oee");
   document.getElementById("tabAlarm").classList.toggle("on", mode === "alarm");
-  renderStatsTop(meta);
+  // 顶部汇总与正文共用同一份重计算结果（原来各算一遍；报警通道多 / 多日 OEE 时开销明显）
+  const pre = {};
+  if (mode === "oee") pre.oee = computeHourlyOee();
+  else if (mode === "alarm") { pre.alarm = computeAlarmStats(); pre.alarmHourly = computeAlarmHourly(); }
+  renderStatsTop(meta, pre);
   body.innerHTML = "";
-  if (mode === "oee") { renderHourlyOee(body); return; }
-  if (mode === "alarm") { renderAlarmStats(body); return; }
+  if (mode === "oee") { renderHourlyOee(body, pre.oee); return; }
+  if (mode === "alarm") { renderAlarmStats(body, pre.alarm, pre.alarmHourly); return; }
   const waitMode = mode === "wait";
   const stKey = waitMode ? "waitStats" : "stats";
   const ptKey = waitMode ? "waitPoints" : "points";
@@ -3556,10 +3705,12 @@ function loop() {
   }
   if (hoverPos) updateWaveTip(); // 跟随滚动时悬停位置对应时间在变，实时刷新提示
   if (S.following) {
+    // 跟随重绘节流 ~10fps：默认 120ms/px 下 1px≈120ms，100ms 刷一次视觉等价，整幅重绘 CPU 降数倍
+    if (!S.dirty && nowMs - (S._lastDraw || 0) < 90) return;
     S.viewEnd = Date.now();
     S.viewStart = S.viewEnd - plotW() * S.msPerPx;
     draw();
-  } else if (S.dirty || (Date.now() - (S._lastDraw || 0)) > 250) {
+  } else if (S.dirty || (nowMs - (S._lastDraw || 0)) > 250) {
     draw(); // 冻结视野下低频刷新：开始计时/状态继续跳动
   }
 }
@@ -3633,6 +3784,29 @@ function serverGone() {
 }
 
 let pendingSave = null;
+/* 用服务端当前实际状态对齐页面：无事件通道直接设 base（并记录状态起始时间 since）；末值不符则补一条事件。
+   historyDone / current 消息共用。since: {通道id: 状态起始时间ms}（后端 Recorder.state_ts） */
+function reconcileCurrent(cur, tNow, since) {
+  since = since || {};
+  for (const id of Object.keys(cur || {})) {
+    const d = S.data.get(id);
+    if (!d) continue;
+    const v = cur[id] ? 1 : 0;
+    const n = d.ts.length;
+    if (n === 0) {
+      const ns = since[id] || d.since || tNow;
+      if (d.base !== v || d.since !== ns) {
+        d.base = v;
+        d.since = ns;
+        d.ver = (d.ver || 0) + 1;
+        S.dataEpoch++;
+      }
+    } else if (d.vs[n - 1] !== v) {
+      addEvent(id, tNow, v);
+    }
+  }
+  S.dirty = true;
+}
 function handleServerMessage(msg) {
   switch (msg.type) {
     case "config":
@@ -3651,25 +3825,25 @@ function handleServerMessage(msg) {
     case "history":
       applyEvents(msg.events || []);
       break;
+    case "current": {
+      reconcileCurrent(msg.states || {}, msg.serverTime || Date.now(), msg.since || {});
+      break;
+    }
     case "historyDone": {
       const base = msg.baseline || {};
       for (const id of Object.keys(base)) {
         const d = S.data.get(id);
-        if (d) d.base = base[id] ? 1 : 0;
+        if (!d) continue;
+        const nb = base[id] ? 1 : 0;
+        if (d.base !== nb) {
+          d.base = nb;
+          d.ver = (d.ver || 0) + 1;
+          S.dataEpoch++;
+        }
       }
       // 服务端当前实际状态对账：页面显示由事件流推导，若与当前实际不符则补齐
-      const cur = msg.current || {};
-      const tNow = msg.serverTime || Date.now();
-      for (const id of Object.keys(cur)) {
-        const d = S.data.get(id);
-        if (!d) continue;
-        const v = cur[id] ? 1 : 0;
-        const n = d.ts.length;
-        if (n === 0) d.base = v;
-        else if (d.vs[n - 1] !== v) addEvent(id, tNow, v);
-      }
+      reconcileCurrent(msg.current || {}, msg.serverTime || Date.now(), msg.since || {});
       resumeFollow();
-      S.dirty = true;
       break;
     }
     case "events":
@@ -4336,7 +4510,7 @@ function renderSettings() {
     const tab = document.createElement("table");
     tab.className = "chtab";
     tab.innerHTML = `<tr><th style="width:22px"></th><th>显示名</th><th>GVL 变量名</th>
-      <th style="width:88px">成员</th><th style="width:32px"></th><th style="width:120px">工作/等待</th><th style="width:132px" title="判定条件：BOOL 用 ON/OFF；数值用 = ≠ &gt; ≥ &lt; ≤ 比较；条件成立时逻辑为 TRUE">判定</th><th style="width:56px">启用</th><th style="width:40px"></th></tr>`;
+      <th style="width:88px">成员</th><th style="width:32px"></th><th style="width:132px" title="判定条件：BOOL 用 ON/OFF；数值用 = ≠ &gt; ≥ &lt; ≤ 比较；条件成立时逻辑为 TRUE">判定</th><th style="width:120px" title="工作n/等待n 同组通道合并为一条轨（可多个工作/多个等待）；无 = 单独一行不统计">工作/等待</th><th style="width:56px">启用</th><th style="width:40px"></th></tr>`;
     (st.channels || []).forEach((ch, chIdx) => {
       if (ch.type === "alarm" || ch.workRole === "alarm") return; // 报警在「报警配置」页管理
       const tr = document.createElement("tr");
@@ -4417,10 +4591,25 @@ function renderSettings() {
 
       const tdRole = document.createElement("td");
       const roleSel = document.createElement("select");
-      // 显示名：无 / 工作 / 等待；存储值 none / start / end（兼容现有配置、日志、报表）。
-      // 旧配置空值按 id 后缀/成员名推断显示；选「无」显式存 none。
-      const curRole = (ch.workRole === "none") ? "none" : (chWorkRole(ch) || "none");
-      for (const [val, txt] of [["none", "无"], ["start", "工作"], ["end", "等待"]]) {
+      // 工作/等待分组：无 / 工作1 / 等待1 / … / 工作10 / 等待10（同站同组号的所有工作/等待通道合并为一条轨）
+      // 旧配置（start/end/空值）按 id 后缀/成员名/变量推断并显示为对应组号；未改动时保持原存储值
+      const rmap = buildStationRoleMap(st);
+      const ri = rmap.get(ch.id);
+      const curRole = (ch.workRole === "none") ? "none" : (ri ? (ri.kind + ri.group) : "none");
+      let maxGroup = 10;
+      for (const c2 of (st.channels || [])) {
+        if (c2.type !== "lift") continue;
+        const gm = /^(?:start|end)(\d+)$/i.exec(String(c2.workRole || ""));
+        const im = /\.(?:start|end)(\d+)$/i.exec(c2.id || "");
+        if (gm) maxGroup = Math.max(maxGroup, parseInt(gm[1], 10));
+        if (im) maxGroup = Math.max(maxGroup, parseInt(im[1], 10));
+      }
+      const roleOpts = [["none", "无"]];
+      for (let g = 1; g <= maxGroup; g++) {
+        roleOpts.push(["start" + g, "工作" + g]);
+        roleOpts.push(["end" + g, "等待" + g]);
+      }
+      for (const [val, txt] of roleOpts) {
         const o = document.createElement("option");
         o.value = val; o.textContent = txt;
         if (curRole === val) o.selected = true;
@@ -4444,7 +4633,7 @@ function renderSettings() {
       del.onclick = () => { st.channels.splice(chIdx, 1); renderSettings(); };
       tdDel.appendChild(del);
 
-      tr.append(tdHandle, tdLabel, tdVar, tdMember, tdPick, tdRole, tdPol, tdEn, tdDel);
+      tr.append(tdHandle, tdLabel, tdVar, tdMember, tdPick, tdPol, tdRole, tdEn, tdDel);
       tab.appendChild(tr);
     });
     card.appendChild(tab);
@@ -4757,8 +4946,7 @@ function applyTheme(name) {
   }
   S.dirty = true;
   if (!document.getElementById("statsOverlay").classList.contains("hidden")) {
-    S._stats = computeCycleStats(S._statsDates);
-    renderStatsCharts();
+    renderStatsCharts(); // 统计数据与主题无关，只需按新配色重绘图表
   }
 }
 document.getElementById("btnTheme").onclick = () => {
