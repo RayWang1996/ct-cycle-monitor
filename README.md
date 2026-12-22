@@ -154,7 +154,7 @@ ct-cycle-monitor/
 │   ├── test_invert_varset.py  判定条件 / 变量集 / 递归变量树自测
 │   ├── test_restart_baseline.py 重启/对账回归自测
 │   └── test_ws.mjs            WebSocket 协议自测（Node 22+）
-├── LICENSE                    MIT
+├── LICENSE                    BSL 1.1（商用需授权，到期转 Apache 2.0）
 └── README.md
 ```
 
@@ -200,4 +200,9 @@ node scripts/test_ws.mjs ws://127.0.0.1:8765/ws 5000
 
 ## License
 
-[MIT](LICENSE)
+[Business Source License 1.1](LICENSE)
+
+- 非生产用途（个人学习、研究、测试评估等）免费；**任何商业用途（包括企业/商业组织内部使用、部署到生产线、二次开发后商用、对外销售或提供服务）均需事先取得作者（RayWang1996 / 王瑞祥）的书面授权**
+- 自 2026-12-22 起的新版本适用 BSL 1.1；Change Date（2030-12-22）后自动转为 Apache License 2.0
+- 历史版本（v1.0–v1.4）仍按发布时的 MIT 许可授权
+- 商业授权请联系：GitHub @RayWang1996
