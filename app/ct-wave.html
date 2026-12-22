@@ -169,6 +169,23 @@
   .tmuted { color: var(--muted); padding: 8px 4px; }
   #treeDialog .lbtns { display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px; }
   #treeMsg { flex: 1; }
+  #probeOverlay { position: fixed; top: 0; right: 0; bottom: 0; left: 0; inset: 0; background: rgba(0,0,0,.6); display: flex; align-items: center;
+    justify-content: center; z-index: 18; }
+  #probeOverlay.hidden { display: none; }
+  #probeDialog { width: min(780px, 94vw); max-height: 82vh; display: flex; flex-direction: column;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; }
+  #probeDialog .ltitle { font-size: 14px; font-weight: 600; margin-bottom: 4px; }
+  #probeHint { font-size: 11px; margin-bottom: 6px; }
+  #probeBody { overflow-y: auto; flex: 1 1 auto; min-height: 120px; max-height: 58vh; font-size: 12px; }
+  .pr-st { font-weight: 600; margin: 10px 0 2px; }
+  .pr-st .pr-sub { font-weight: 400; color: var(--muted); font-size: 11px; margin-left: 6px; }
+  .pr-row { display: flex; align-items: center; gap: 6px; padding: 2px 4px; border-radius: 4px; }
+  .pr-row:hover { background: var(--btn-bg); }
+  .pr-row label { display: flex; align-items: center; gap: 6px; cursor: pointer; flex: 1; min-width: 0; }
+  .pr-var { color: var(--muted); font-size: 11px; font-family: Consolas, monospace; }
+  .pr-alarm { color: #f85149; font-size: 11px; }
+  #probeDialog .lbtns { display: flex; align-items: center; justify-content: flex-end; gap: 8px; margin-top: 8px; }
+  #probeMsg { flex: 1; font-size: 12px; color: var(--muted); }
   .label-edit { position: fixed; z-index: 30; background: var(--input-bg); border: 1px solid var(--accent);
     color: var(--text); font-size: 12px; font-family: "Microsoft YaHei", sans-serif; padding: 2px 6px;
     border-radius: 4px; outline: none; }
@@ -306,6 +323,7 @@
           <div class="sthead" style="margin-bottom:6px;">
             <select id="alarmAddStation"></select>
             <button class="addbtn" id="btnAddAlarm">＋ 添加报警变量</button>
+            <button class="addbtn" id="btnProbeAlarms" title="只读连接所有已添加站点，自动探测 GVL 中 gLv{n}St{n}_ 前缀的 BOOL 报警变量">自动探测报警</button>
           </div>
           <div id="alarmList"></div>
         </div>
@@ -371,6 +389,19 @@
     <div class="lbtns">
       <span id="treeMsg"></span>
       <button class="tbtn" id="treeCancel">关闭</button>
+    </div>
+  </div>
+</div>
+
+<div id="probeOverlay" class="hidden">
+  <div id="probeDialog">
+    <div class="ltitle">自动探测报警</div>
+    <div id="probeHint" class="tmuted">只读连接所有已添加站点，探测 GVL 中 <code>gLv{n}St{n}_</code> 前缀的 BOOL 报警变量；勾选后点「导入选中」，再点配置页「保存」写入配置。</div>
+    <div id="probeBody"></div>
+    <div class="lbtns">
+      <span id="probeMsg"></span>
+      <button class="tbtn" id="probeCancel">取消</button>
+      <button class="tbtn" id="probeImport" style="background:#1f6feb;border-color:#1f6feb;color:#fff;">导入选中</button>
     </div>
   </div>
 </div>
@@ -4762,6 +4793,186 @@ document.getElementById("btnAddAlarm").onclick = () => {
   const stName = document.getElementById("alarmAddStation").value;
   if (stName) addAlarmToStation(stName);
 };
+
+/* ---------------- 自动探测报警（报警配置页）：只读连接所有已添加站点 → 弹出结果 → 勾选导入 wcfg（点保存才落盘） ---------------- */
+let probeData = [];   // [{name, ip, ok, error, alarms, skipped, newAlarms:[{var,varSet,label,value,checked}]}]
+
+function closeProbeDialog() {
+  document.getElementById("probeOverlay").classList.add("hidden");
+  probeData = [];
+}
+
+function probeSelectedCount() {
+  let n = 0;
+  for (const r of probeData) for (const a of r.newAlarms) if (a.checked) n++;
+  return n;
+}
+function updateProbeImportBtn() {
+  const n = probeSelectedCount();
+  const btn = document.getElementById("probeImport");
+  btn.disabled = n === 0;
+  btn.style.opacity = n === 0 ? "0.5" : "1";
+  btn.textContent = n > 0 ? `导入选中（${n}）` : "导入选中";
+}
+
+function renderProbeResults() {
+  const body = document.getElementById("probeBody");
+  body.innerHTML = "";
+  let totalNew = 0, totalSkipped = 0, totalAlarms = 0;
+  for (const r of probeData) {
+    const st = document.createElement("div");
+    const head = document.createElement("div");
+    head.className = "pr-st";
+    const sub = document.createElement("span");
+    sub.className = "pr-sub";
+    head.textContent = `${r.name}（${r.ip}）`;
+    if (!r.ok) {
+      sub.textContent = "探测失败：" + (r.error || "未知错误");
+      sub.style.color = "#f85149";
+      head.appendChild(sub); st.appendChild(head); body.appendChild(st);
+      continue;
+    }
+    const nAlarms = r.alarms.length;
+    totalAlarms += nAlarms;
+    totalNew += r.newAlarms.length;
+    totalSkipped += r.skipped;
+    sub.textContent = nAlarms === 0
+      ? "未发现 gLv{n}St{n}_ 前缀的 BOOL 报警变量"
+      : `发现 ${nAlarms} 个报警变量` +
+        (r.skipped ? `（已在配置中 ${r.skipped} 个，已跳过）` : "") +
+        (r.newAlarms.length ? `，新增 ${r.newAlarms.length} 个` : "");
+    head.appendChild(sub);
+    st.appendChild(head);
+    for (const a of r.newAlarms) {
+      const row = document.createElement("div");
+      row.className = "pr-row";
+      const lab = document.createElement("label");
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.checked = a.checked;
+      cb.onchange = () => { a.checked = cb.checked; updateProbeImportBtn(); };
+      const nm = document.createElement("span");
+      nm.textContent = a.label || a.var;
+      const vv = document.createElement("span");
+      vv.className = "pr-var";
+      vv.textContent = a.var + (a.varSet ? "（变量集 " + a.varSet + "）" : "");
+      lab.appendChild(cb); lab.appendChild(nm); lab.appendChild(vv);
+      row.appendChild(lab);
+      if (a.value === true) {
+        const al = document.createElement("span");
+        al.className = "pr-alarm";
+        al.textContent = "当前报警中";
+        row.appendChild(al);
+      }
+      st.appendChild(row);
+    }
+    body.appendChild(st);
+  }
+  const msg = document.getElementById("probeMsg");
+  msg.textContent = probeData.length
+    ? `共发现 ${totalAlarms} 个报警变量，可新增 ${totalNew} 个` + (totalSkipped ? `（已存在 ${totalSkipped} 个已跳过）` : "")
+    : "";
+  updateProbeImportBtn();
+}
+
+async function openProbeAlarms() {
+  const stations = ((wcfg && wcfg.stations) || [])
+    .map(s => ({ name: String(s.name || "").trim(), ip: String(s.ip || "").trim() }))
+    .filter(s => s.name && s.ip);
+  if (!stations.length) { toast("请先添加站点（名称 / IP）"); return; }
+  probeData = [];
+  document.getElementById("probeOverlay").classList.remove("hidden");
+  const body = document.getElementById("probeBody");
+  body.innerHTML = `<div class="tmuted">正在探测 ${stations.length} 个站点的报警变量…（只读连接 PLC，可能需要一些时间）</div>`;
+  const msg = document.getElementById("probeMsg");
+  msg.textContent = "探测中…";
+  const imp = document.getElementById("probeImport");
+  imp.disabled = true; imp.style.opacity = "0.5"; imp.textContent = "导入选中";
+  try {
+    const resp = await fetch("/api/probe_alarms", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ stations }),
+    });
+    const data = await resp.json();
+    if (!data.ok) throw new Error(data.error || "探测失败");
+    const results = data.results || [];
+    const byName = new Map();
+    for (const r of results) byName.set(r.name, r);
+    for (const stInfo of stations) {
+      const r = byName.get(stInfo.name) || { ok: false, error: "无返回结果", alarms: [] };
+      const stCfg = (wcfg.stations || []).find(s => s.name === stInfo.name) || { channels: [] };
+      const existing = new Set();
+      for (const ch of (stCfg.channels || [])) {
+        if (ch.type === "alarm" || ch.workRole === "alarm") {
+          existing.add(((ch.varSet && ch.varSet !== "GVL") ? ch.varSet : "") + "|" + (ch.var || ""));
+        }
+      }
+      const alarms = Array.isArray(r.alarms) ? r.alarms : [];
+      const seen = new Set();
+      const newAlarms = [];
+      let skipped = 0;
+      for (const a of alarms) {
+        const key = ((a.varSet && a.varSet !== "GVL") ? a.varSet : "") + "|" + a.var;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        if (existing.has(key)) { skipped++; continue; }
+        newAlarms.push({ var: a.var, varSet: a.varSet || "", label: a.label || a.var, value: a.value, checked: true });
+      }
+      probeData.push({ name: stInfo.name, ip: stInfo.ip, ok: !!r.ok, error: r.error || "", alarms, skipped, newAlarms });
+    }
+    renderProbeResults();
+  } catch (err) {
+    body.innerHTML = `<div class="tmuted">探测失败: ${escapeHtml(String(err && err.message ? err.message : err))}</div>`;
+    msg.textContent = "";
+  }
+}
+
+function importProbeSelected() {
+  let added = 0;
+  for (const r of probeData) {
+    if (!r.ok) continue;
+    const st = (wcfg.stations || []).find(s => s.name === r.name);
+    if (!st) continue;
+    st.channels = st.channels || [];
+    const existing = new Set();
+    for (const ch of st.channels) {
+      if (ch.type === "alarm" || ch.workRole === "alarm") {
+        existing.add(((ch.varSet && ch.varSet !== "GVL") ? ch.varSet : "") + "|" + (ch.var || ""));
+      }
+    }
+    for (const a of r.newAlarms) {
+      if (!a.checked) continue;
+      const key = ((a.varSet && a.varSet !== "GVL") ? a.varSet : "") + "|" + a.var;
+      if (existing.has(key)) continue;
+      let n = st.channels.filter(c => c.type === "alarm" || c.workRole === "alarm").length + 1;
+      let id = `${st.name}.alarm${n}`;
+      while (st.channels.some(c => c.id === id)) { n++; id = `${st.name}.alarm${n}`; }
+      const ch = {
+        id, var: a.var, member: "", type: "alarm", label: a.label || a.var,
+        labels: ["正常", "报警"], ctEdge: "", ctRole: "", workRole: "alarm",
+      };
+      if (a.varSet && a.varSet !== "GVL") ch.varSet = a.varSet;
+      st.channels.push(ch);
+      existing.add(key);
+      added++;
+    }
+  }
+  closeProbeDialog();
+  renderAlarmSettings();
+  const msg = document.getElementById("dlgMsg");
+  if (added > 0) {
+    if (msg) msg.textContent = `已导入 ${added} 个报警变量（尚未保存，请点击「保存」写入配置）`;
+    toast(`已导入 ${added} 个报警变量，请点击「保存」生效`);
+  } else {
+    toast("没有新增的报警变量");
+  }
+}
+document.getElementById("btnProbeAlarms").onclick = openProbeAlarms;
+document.getElementById("probeCancel").onclick = closeProbeDialog;
+document.getElementById("probeImport").onclick = importProbeSelected;
+document.getElementById("probeOverlay").addEventListener("click", (e) => {
+  if (e.target && e.target.id === "probeOverlay") closeProbeDialog();
+});
 
 function collectSettings() {
   const msgEl = document.getElementById("dlgMsg");

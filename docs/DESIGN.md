@@ -10,7 +10,7 @@ ct_monitor.py
   ├─ OPC UA 订阅层：按站独立连接/订阅，站内 nodeid → 通道映射隔离
   ├─ Recorder：消抖、状态机、重启种子对齐、5 秒周期对账
   ├─ LogStore：logs/events-YYYY-MM-DD.log 按天轮转 + 超期清理
-  ├─ aiohttp：GET /、GET /ws、GET /api/export、GET /api/browse
+  ├─ aiohttp：GET /、GET /ws、GET /api/export、GET /api/browse、POST /api/probe_alarms
   └─ exporter.py：openpyxl 生成 10-Sheet Excel 报表
         │  WebSocket（同源 /ws）
         ▼
@@ -100,6 +100,7 @@ ct-wave.html（单页前端，原生 Canvas，无外部依赖）
 | `GET /api/browse?ip=...&set=GVL` | 该 GVL 下变量列表：`{children:[显示名…], nodes:[{name, hasKids}…]}` |
 | `GET /api/browse?ip=...&set=GVL&path=0.2.1` | 按过滤后子节点序号逐级下钻，返回该节点一层子节点（同结构） |
 | `GET /api/browse?ip=...&set=GVL&path=0.2.1&node=1` | 选中节点才读：`{name, valType: bool/number/string/other, value, dtype}`（判定条件编辑器用）；旧 `&var=<变量名>` 兼容（默认 GVL） |
+| `POST /api/probe_alarms` | 自动探测报警：请求 `{stations:[{name,ip}]}` → 并行（≤6 站）只读连接各站，遍历 `Application.GlobalVars` 下所有 GVL 变量集，返回名字匹配 `^gLv\d+St\d+_`（忽略大小写）且为 BOOL 的变量 `{var, varSet(GVL 为空), label(去前缀), value}`；响应 `{ok, results:[{name,ip,ok,error?,alarms}]}`（单站失败不影响其他站），报警配置页「自动探测报警」弹窗用 |
 
 WebSocket 连接建立后客户端发送 `{"type":"load","sinceTs":0}` 拉取全量历史，服务端分块推送 `history` 后发送 `historyDone`（`sinceTs` 非法时回退 0）；随后只推送增量 `events`，并在每个站点完成基线读取后推送 `current`。
 

@@ -153,6 +153,7 @@ async def bname(node) -> str:
 COND_OPS = ("eq", "ne", "gt", "ge", "lt", "le")
 COND_OPS_STR = ("eq", "ne")
 OP_LABELS = {"eq": "=", "ne": "≠", "gt": ">", "ge": "≥", "lt": "<", "le": "≤"}
+ALARM_VAR_RE = re.compile(r"^gLv\d+St\d+_", re.IGNORECASE)
 BUILTIN_DTYPE = {
     1: "Boolean", 2: "SByte", 3: "Byte", 4: "Int16", 5: "UInt16", 6: "Int32", 7: "UInt32",
     8: "Int64", 9: "UInt64", 10: "Float", 11: "Double", 12: "String", 13: "DateTime",
@@ -1198,6 +1199,89 @@ class App:
             text=json.dumps(payload, ensure_ascii=False),
             content_type="application/json", charset="utf-8")
 
+    # ---- 自动探测报警变量（报警配置页「自动探测报警」按钮用） ----
+    async def _probe_station_alarms(self, ip: str) -> dict:
+        """只读探测一个站点：所有 GVL 变量集下名字匹配 gLv{n}St{n}_ 前缀的 BOOL 变量。
+        返回 {ok, plc, alarms:[{var, varSet(GVL 为空), label, value}]}。"""
+        if Client is None:
+            return {"ok": False, "error": "asyncua 未安装", "alarms": []}
+        port = int(self.cfg.get("opcua", {}).get("port", 4840))
+        url = f"opc.tcp://{ip}:{port}"
+        async with Client(url, timeout=8) as c:
+            plc = await find_plc_name(c)
+            if not plc:
+                return {"ok": False, "error": "未找到 PLC 名（DeviceSet）", "alarms": []}
+            sets = await browse_sets(c, plc)
+            if not sets:
+                sets = {"GVL": c.get_node(f"ns=4;s=|var|{plc}.Application.GVL")}
+            alarms = []
+            seen = set()
+            for sname, snode in sets.items():
+                try:
+                    kids = await child_nodes(snode)
+                except Exception:
+                    continue
+                for name, node in kids.items():
+                    if not ALARM_VAR_RE.match(name):
+                        continue
+                    key = (sname, name)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    try:
+                        vtype, val, dtype = await read_val_type(c, node)
+                    except Exception:
+                        continue
+                    if not (vtype == "bool" or dtype == "Boolean"):
+                        continue
+                    label = ALARM_VAR_RE.sub("", name, 1) or name
+                    alarms.append({
+                        "var": name,
+                        "varSet": "" if sname == "GVL" else sname,
+                        "label": label,
+                        "value": (True if val else False) if val is not None else None,
+                    })
+            alarms.sort(key=lambda a: (a["varSet"], a["var"]))
+            return {"ok": True, "plc": plc, "alarms": alarms}
+
+    async def probe_alarms(self, request):
+        """POST {"stations":[{name, ip}]} → {"ok":true,"results":[{name, ip, ok, error?, alarms:[...]}]}
+        并行只读探测各站报警变量（最多 6 站并发，单站超时 45s；错误按站返回，不影响其他站）。"""
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "请求格式错误"}, status=400)
+        stations = body.get("stations") if isinstance(body, dict) else None
+        if not isinstance(stations, list) or not stations:
+            return web.json_response({"ok": False, "error": "缺少 stations"})
+        sem = asyncio.Semaphore(6)
+
+        async def one(name: str, ip: str) -> dict:
+            async with sem:
+                try:
+                    r = await asyncio.wait_for(self._probe_station_alarms(ip), timeout=45)
+                except Exception as e:
+                    r = {"ok": False, "error": f"{type(e).__name__}: {str(e)[:100]}", "alarms": []}
+                r["name"] = name
+                r["ip"] = ip
+                return r
+
+        tasks = []
+        for st in stations:
+            if not isinstance(st, dict):
+                continue
+            name = str(st.get("name") or "").strip()
+            ip = str(st.get("ip") or "").strip()
+            if name and ip:
+                tasks.append(one(name, ip))
+        results = list(await asyncio.gather(*tasks))
+        total = sum(len(r.get("alarms") or []) for r in results)
+        log(f"自动探测报警: {len(results)} 站，发现 {total} 个候选报警变量")
+        payload = {"ok": True, "results": results}
+        return web.Response(
+            text=json.dumps(payload, ensure_ascii=False),
+            content_type="application/json", charset="utf-8")
+
     # ---- WebSocket ----
     def _check_login(self, username, password):
         """校验账号密码；成功返回会话 {username, role, is_boss}，失败返回 None。"""
@@ -1536,6 +1620,7 @@ class App:
         app.router.add_get("/ws", self.ws_handler)
         app.router.add_get("/api/export", self.export_report)
         app.router.add_get("/api/browse", self.browse_station)
+        app.router.add_post("/api/probe_alarms", self.probe_alarms)
         runner = web.AppRunner(app)
         await runner.setup()
         host = self.args.host or self.cfg.get("web", {}).get("host", "127.0.0.1")
