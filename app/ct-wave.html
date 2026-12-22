@@ -527,6 +527,14 @@ function fmtHM(ms) {
   const d = new Date(ms);
   return pad2(d.getHours()) + ":" + pad2(d.getMinutes());
 }
+/* 左侧状态计时：HH:MM:SS（两位小时，超过 24h 小时位继续累加） */
+function fmtClock(sec) {
+  sec = Math.max(0, Math.floor(sec));
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  return pad2(h) + ":" + pad2(m) + ":" + pad2(s);
+}
 const clamp = (v, a, b) => v < a ? a : (v > b ? b : v);
 function upperBound(arr, x) { // 第一个 > x 的下标
   let lo = 0, hi = arr.length;
@@ -551,9 +559,10 @@ function timeToX(t) { return LEFTW + (t - S.viewStart) / S.msPerPx; }
 function xToTime(x) { return S.viewStart + (x - LEFTW) * S.msPerPx; }
 
 /* ---------------- 配置应用 ---------------- */
-/* 通道工作角色：start = 开始工作，end = 结束工作进入等待。
-   优先 workRole 字段；其次按通道 id 后缀（.startN / .endN）；最后按成员名兼容（WP_Done / HP_Done） */
+/* 通道工作角色：start = 工作（工作通道），end = 等待（等待通道），none = 无（显式不参与工作/等待配对与统计）。
+   优先 workRole 字段；空值按旧规则兼容推断：id 后缀（.startN / .endN）→ 成员名（WP_Done / HP_Done） */
 function chWorkRole(ch) {
+  if (ch.workRole === "none") return "";
   if (ch.workRole === "start" || ch.workRole === "end") return ch.workRole;
   const m = /\.(start|end)\d+$/i.exec(ch.id || "");
   if (m) return m[1].toLowerCase();
@@ -664,7 +673,7 @@ function buildRows() {
   for (const st of S.stations) {
     if (!S.visible.has(st.name)) continue;
     const firstRowIdx = S.rows.length; // 站点名不占独立行：标在该站首个通道行的波形左侧
-    // 同一气缸 开始工作(startN) + 结束工作(endN) 通道合并为一条线（工作=1 / 等待=0），按 id 后缀配对
+    // 同一气缸 工作(startN) + 等待(endN) 通道合并为一条线（工作=1 / 等待=0），按 id 后缀配对
     const liftGroups = new Map();
     for (const ch of S.channels) {
       if (ch.station !== st.name || chDisabled(ch)) continue;
@@ -687,9 +696,15 @@ function buildRows() {
         const dn = grp.find(c => chWorkRole(c) === "end") || null;
         if (up && dn) {
           S.rows.push({ kind: "cyl", lane: getCylLane(st.name, key, up, dn), h: LANE_H });
+          // 同组里多余通道（角色为无或重复角色）仍按单通道泳道单独画
+          for (const c of grp) {
+            if (c !== up && c !== dn) {
+              S.rows.push({ kind: "chan", lane: { kind: "chan", station: st.name, ch: c }, h: LANE_H });
+            }
+          }
           continue;
         }
-        // 只有单个信号（或没配开始/结束角色）→ 按单通道泳道画
+        // 只有单个信号（或没配工作/等待角色）→ 按单通道泳道画
         for (const c of grp) {
           S.rows.push({ kind: "chan", lane: { kind: "chan", station: st.name, ch: c }, h: LANE_H });
         }
@@ -934,20 +949,29 @@ function breakSpansInView(t0, t1) {
   return out;
 }
 function mergeCylRaw(upD, dnD) {
-  // 原始合并事件（未过滤）：WP_Done 上升沿 → 1；HP_Done 上升沿 → 0
-  const ts = [], vs = [];
+  // 按电平合并（未过滤）：up = 工作通道，dn = 等待通道。
+  // 工作 = 工作通道 TRUE 且 等待通道 FALSE → 1；等待通道 TRUE（不管工作通道是否为 TRUE）或 双 OFF → 0（等待）。
+  // 对两通道的全部跳变（上升+下降沿）与初始状态求 state = work && !wait，只输出真实状态变化；
+  // 同一毫秒的跳变合并后再求状态（等待优先）。
+  const evs = [];
   const upTs = upD ? upD.ts : [], upVs = upD ? upD.vs : [];
   const dnTs = dnD ? dnD.ts : [], dnVs = dnD ? dnD.vs : [];
-  let i = 0, j = 0;
-  while (i < upTs.length || j < dnTs.length) {
-    const takeUp = i < upTs.length && (j >= dnTs.length || upTs[i] <= dnTs[j]);
-    if (takeUp) {
-      if (upVs[i] === 1) { ts.push(upTs[i]); vs.push(1); }
-      i++;
-    } else {
-      if (dnVs[j] === 1) { ts.push(dnTs[j]); vs.push(0); }
-      j++;
+  for (let i = 0; i < upTs.length; i++) evs.push([upTs[i], 0, upVs[i] ? 1 : 0]);
+  for (let j = 0; j < dnTs.length; j++) evs.push([dnTs[j], 1, dnVs[j] ? 1 : 0]);
+  evs.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  let w = (upD && upD.base) ? 1 : 0;
+  let q = (dnD && dnD.base) ? 1 : 0;
+  let st = (w && !q) ? 1 : 0;
+  const ts = [], vs = [];
+  let k = 0;
+  while (k < evs.length) {
+    const t = evs[k][0];
+    while (k < evs.length && evs[k][0] === t) {
+      if (evs[k][1] === 0) w = evs[k][2]; else q = evs[k][2];
+      k++;
     }
+    const ns = (w && !q) ? 1 : 0;
+    if (ns !== st) { ts.push(t); vs.push(ns); st = ns; }
   }
   return { ts, vs };
 }
@@ -978,7 +1002,7 @@ function buildTimeline(lane) {
   const key = (upD ? upD.ts.length + ":" + upD.base : "-") + "|" + (dnD ? dnD.ts.length + ":" + dnD.base : "-") + "|" + minSec;
   if (lane._tl && lane._tlKey === key) return lane._tl;
 
-  // 1) 合并原始事件（WP↑ → 1 开始；HP↑ → 0 结束）
+  // 1) 按电平合并事件（工作通道 TRUE 且 等待通道 FALSE → 1；否则 0）
   const raw = mergeCylRaw(upD, dnD);
   const mts = raw.ts, mvs = raw.vs;
 
@@ -1011,7 +1035,7 @@ function buildTimeline(lane) {
   if (pendingRise !== null) { ts.push(pendingRise); vs.push(1); }
 
   // 3) 去掉与当前状态相同的冗余跳变（例如起点状态已是 0、又来一条 0），避免出现"无跳变的时间标签"
-  const baseV = (upD && upD.base) ? 1 : 0;
+  const baseV = (upD && upD.base && !(dnD && dnD.base)) ? 1 : 0;
   const fts = [], fvs = [];
   let stv = baseV;
   for (let k = 0; k < ts.length; k++) {
@@ -1308,8 +1332,8 @@ function drawLaneRow(ctx, lane, y, stationTag) {
   ctx.textBaseline = "middle";
   ctx.fillText(laneTitle(lane), STZONE + 12, y + LANE_H / 2 + 1, prodR - 62 - (STZONE + 12) - 6);
 
-  // 当日产量（开始→结束 完成一次 = 1 件；仅气缸/顶升通道显示）："产量" 文字 + 青色数字
-  if (lane.kind === "cyl" || (lane.ch && lane.ch.type === "lift")) {
+  // 当日产量（完成一个工作段 = 1 件；仅气缸合并轨显示，属性为无/单通道泳道不参与统计）："产量" 文字 + 青色数字
+  if (lane.kind === "cyl") {
     const dc = String(dailyCount(tl));
     ctx.font = "11px Consolas, monospace";
     ctx.textAlign = "right";
@@ -1329,14 +1353,15 @@ function drawLaneRow(ctx, lane, y, stationTag) {
   ctx.lineTo(sepX + .5, y + LANE_H - 11);
   ctx.stroke();
 
-  // 计时：当前报警时显示"报警中 x"（红色，自当前连续报警段起点计）；否则工作显示"已工作 x"，等待显示"已等待 x"（扣除休息时段重叠）
-  if (lane.kind === "cyl" || (lane.ch && lane.ch.type === "lift")) {
+  // 计时（仅气缸合并轨）：当前报警时显示"报警中 HH:MM:SS"（红色，自当前连续报警段起点计）；
+  // 否则工作显示"已工作 HH:MM:SS"，等待显示"已等待 HH:MM:SS"（扣除休息时段重叠）
+  if (lane.kind === "cyl") {
     const alarmSince = currentAlarmStart(lane.station);
     let prefix, valStr, tcol;
     if (alarmSince !== null) {
       const now = Date.now();
       const elapsed = Math.max(0, now - alarmSince) / 1000;
-      valStr = elapsed.toFixed(1) + "s";
+      valStr = fmtClock(elapsed);
       prefix = "报警中";
       tcol = P.alarm || "#f85149";
     } else {
@@ -1348,7 +1373,7 @@ function drawLaneRow(ctx, lane, y, stationTag) {
       } else {
         const now = Date.now();
         const elapsed = Math.max(0, now - tl.ts[k] - restOverlapMs(tl.ts[k], now)) / 1000;
-        valStr = elapsed.toFixed(1) + "s";
+        valStr = fmtClock(elapsed);
         prefix = v ? "已工作" : "已等待";
         tcol = v ? P.timer : P.dn;
       }
@@ -1364,15 +1389,20 @@ function drawLaneRow(ctx, lane, y, stationTag) {
     }
   }
 
-  // 左列：当前状态徽标（工作 / 等待）
+  // 左列：当前状态徽标（气缸合并轨：工作 / 等待；属性为无/单通道泳道：TRUE / FALSE）
   ctx.beginPath();
   ctx.roundRect(bx, by, bw, bh, 4);
   if (v) { ctx.fillStyle = color; ctx.fill(); }
   else { ctx.strokeStyle = P.badgeBorder; ctx.lineWidth = 1; ctx.stroke(); }
   ctx.fillStyle = v ? P.badgeOnText : P.muted;
-  ctx.font = "11px 'Microsoft YaHei', sans-serif";
   ctx.textAlign = "center";
-  ctx.fillText(v ? "工作" : "等待", bx + bw / 2, by + bh / 2 + 1);
+  if (lane.kind === "cyl") {
+    ctx.font = "11px 'Microsoft YaHei', sans-serif";
+    ctx.fillText(v ? "工作" : "等待", bx + bw / 2, by + bh / 2 + 1);
+  } else {
+    ctx.font = "11px Consolas, monospace";
+    ctx.fillText(v ? "TRUE" : "FALSE", bx + bw / 2, by + bh / 2 + 1);
+  }
 
   // 波形 + CT 时间标签
   if (S.theme === "fill") {
@@ -2777,6 +2807,65 @@ function computeAlarmStats(dates) {
   perCh.sort((a, b) => (b.count - a.count) || (b.durMs - a.durMs));
   return { perStation, perCh, totalCount, activeCount };
 }
+/* 按小时报警统计（按所选统计日期）：逐天列出「有报警」的小时（触发次数>0 或累计时长>0）。
+   整线报警总数 = 触发时刻落在该小时内的触发次数之和（多站/多报警相加）；
+   累计时长 = 各报警段与该小时 [h:00, h+1:00) 重叠时长之和（跨小时按重叠切分，多报警同时报警各自累计）。
+   同时给出按站点的报警明细，供页面展开查看。 */
+function computeAlarmHourly(dates) {
+  const dateSet = dates || selectedDateSet();
+  const dateKeys = Array.from(dateSet).sort();
+  const chs = [];
+  for (const st of S.stations) {
+    for (const ch of S.channels) {
+      if (ch.station !== st.name || ch.type !== "alarm" || chDisabled(ch)) continue;
+      chs.push({ station: st.name, ch, spans: channelAlarmSpans(ch).spans });
+    }
+  }
+  const days = [];
+  for (const dk of dateKeys) {
+    const [ds] = dayBoundsOf(dk);
+    const hours = [];
+    for (let h = 0; h < 24; h++) {
+      const a = ds + h * 3600000, b = a + 3600000;
+      let count = 0, durMs = 0;
+      const perSt = new Map();
+      for (const item of chs) {
+        let c = 0, d = 0;
+        for (const sp of item.spans) {
+          if (sp.triggered && sp.s >= a && sp.s < b) c++;
+          const ov = Math.min(sp.e, b) - Math.max(sp.s, a);
+          if (ov > 0) d += ov;
+        }
+        if (c > 0 || d > 0) {
+          count += c; durMs += d;
+          let m = perSt.get(item.station);
+          if (!m) { m = new Map(); perSt.set(item.station, m); }
+          m.set(item.ch, {
+            label: item.ch.label || item.ch.var, var: item.ch.var, count: c, durMs: d,
+          });
+        }
+      }
+      if (count > 0 || durMs > 0) {
+        const stations = Array.from(perSt.entries()).map(([name, m]) => {
+          const alarms = Array.from(m.values())
+            .sort((x, y) => (y.count - x.count) || (y.durMs - x.durMs));
+          return {
+            name,
+            count: alarms.reduce((s, x) => s + x.count, 0),
+            durMs: alarms.reduce((s, x) => s + x.durMs, 0),
+            alarms,
+          };
+        }).sort((x, y) => (y.count - x.count) || (y.durMs - x.durMs) || (x.name < y.name ? -1 : 1));
+        hours.push({
+          h, label: pad2(h) + ":00-" + pad2(h + 1) + ":00",
+          count, durMs, stations,
+        });
+      }
+    }
+    days.push({ date: dk, hours });
+  }
+  return { days };
+}
 function fmtDT(ms) {
   const d = new Date(ms);
   return pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()) + " " + fmtHMS(ms);
@@ -2792,6 +2881,49 @@ function renderAlarmStats(body) {
     '<table class="stdtab" style="width:100%"><tr><th>排名</th><th>站点</th><th>报警次数</th><th>累计时长(s)</th><th>报警中</th></tr>' +
     (stRows || '<tr><td colspan="5">暂无报警触发记录</td></tr>') + '</table>';
   body.appendChild(wrap1);
+  // 按小时报警：逐天列出有报警的小时；点左侧小三角纵向展开该小时各站报警明细（左列站点 / 右列该站报警明细）
+  const wrapH = document.createElement("div");
+  wrapH.className = "stchart";
+  const hd = computeAlarmHourly();
+  let hHtml = '<div style="font-weight:600;margin-bottom:4px;">按小时报警（点击 ▸ 展开该小时各站报警明细）</div>';
+  for (const day of hd.days) {
+    hHtml += `<div style="font-size:12px;color:var(--muted);margin:6px 0 2px;">${escapeHtml(day.date)}</div>`;
+    const head = '<tr><th style="width:26px"></th><th>时间段</th><th>整线报警总数</th><th>累计时长(s)</th></tr>';
+    if (!day.hours.length) {
+      hHtml += `<table class="stdtab" style="width:100%">${head}` +
+        '<tr><td></td><td colspan="3">暂无报警触发记录</td></tr></table>';
+      continue;
+    }
+    let dayCount = 0, dayDurMs = 0;
+    const rows = day.hours.map(x => {
+      dayCount += x.count; dayDurMs += x.durMs;
+      const detRows = x.stations.map(st => {
+        const txt = st.alarms.map(a =>
+          escapeHtml(a.label) + (a.count > 0 ? " ×" + a.count : "") +
+          "（" + (a.durMs / 1000).toFixed(1) + "s）").join("　");
+        return `<tr><td style="width:30%">${escapeHtml(st.name)}</td><td>${txt}</td></tr>`;
+      }).join("");
+      return '<tr>' +
+        '<td style="text-align:center"><span class="al-tri" style="cursor:pointer;user-select:none;display:inline-block;min-width:14px;color:var(--text);">▸</span></td>' +
+        `<td>${x.label}</td><td>${x.count}</td><td>${(x.durMs / 1000).toFixed(1)}</td></tr>` +
+        '<tr class="hidden al-hour-detail"><td colspan="4" style="padding:4px 8px 8px 26px;">' +
+        '<table class="stdtab" style="width:100%;margin:0;">' +
+        '<tr><th style="width:30%;text-align:left;">站点</th><th style="text-align:left;">该站报警明细</th></tr>' +
+        detRows + '</table></td></tr>';
+    }).join("");
+    hHtml += `<table class="stdtab" style="width:100%">${head}${rows}` +
+      `<tr class="sum"><td></td><td>当日合计</td><td>${dayCount}</td><td>${(dayDurMs / 1000).toFixed(1)}</td></tr></table>`;
+  }
+  wrapH.innerHTML = hHtml;
+  wrapH.querySelectorAll(".al-tri").forEach(tri => {
+    tri.onclick = () => {
+      const det = tri.closest("tr").nextElementSibling;
+      if (!det) return;
+      const hidden = det.classList.toggle("hidden");
+      tri.textContent = hidden ? "▸" : "▾";
+    };
+  });
+  body.appendChild(wrapH);
   const wrap2 = document.createElement("div");
   wrap2.className = "stchart";
   const trig = s.perCh.filter(x => x.count > 0 || x.active);
@@ -2974,7 +3106,7 @@ function renderStatsTop(meta) {
   const label = waitMode ? "平均等待 Top3 站点" : "平均耗时 Top3 站点";
   const ranked = stats.filter(s => s[stKey].count > 0)
     .sort((a, b) => b[stKey].mean - a[stKey].mean).slice(0, 3);
-  const ign = meta ? `<span class="muted">已忽略 &lt;${meta.minSec}s 异常周期：${meta.ignoredTotal} 次（开始→结束 或 结束→开始 过短）</span>` : "";
+  const ign = meta ? `<span class="muted">已忽略 &lt;${meta.minSec}s 异常周期：${meta.ignoredTotal} 次（工作段用时 或 上次结束→本次开始 过短）</span>` : "";
   if (!ranked.length) {
     el.innerHTML = `<span class="muted">${label}：暂无数据</span>` + ign;
     return;
@@ -3017,7 +3149,7 @@ function renderStatsCharts() {
   const stKey = waitMode ? "waitStats" : "stats";
   const ptKey = waitMode ? "waitPoints" : "points";
   if (!stats.length) { body.textContent = "暂无数据"; return; }
-  const noDataText = waitMode ? "暂无数据（尚无 结束→开始 等待记录）" : "暂无数据（尚无完整的 开始→结束 周期）";
+  const noDataText = waitMode ? "暂无数据（尚无 上一次工作结束→下一次工作开始 等待记录）" : "暂无数据（尚无完整的工作段周期）";
   const items = [];
   for (const st of stats) {
     const block = document.createElement("div");
@@ -3283,7 +3415,7 @@ function exportStatsImage() {
         : topLabel + "：暂无数据";
       summaryText += `　已忽略 <${meta.minSec}s 异常周期：${meta.ignoredTotal} 次`;
       blocks.push(makeStatsExportHeader(mctx, W, M, CW, modeLabel, dateLabel, nowTxt, summaryText));
-      const noDataText = waitMode ? "暂无数据（尚无 结束→开始 等待记录）" : "暂无数据（尚无完整的 开始→结束 周期）";
+      const noDataText = waitMode ? "暂无数据（尚无 上一次工作结束→下一次工作开始 等待记录）" : "暂无数据（尚无完整的工作段周期）";
       for (const st of stats) {
         const stt = st[stKey] || st.stats;
         const titleText = `${st.station}　平均 ${fmtS(stt.mean)}s（${stt.count} 次）`;
@@ -3344,6 +3476,22 @@ function exportStatsImage() {
       blocks.push(makeStatsTableBlock(mctx, W, M, CW, "分站报警次数",
         ["排名", "站点", "报警次数", "累计时长(s)", "报警中"], stRows,
         { colFracs: [0.1, 0.3, 0.2, 0.2, 0.2], emptyText: "暂无报警触发记录" }));
+      // 按小时报警汇总（不含展开明细；页面可展开查看各站明细）
+      const hd = computeAlarmHourly();
+      for (const day of hd.days) {
+        let dc = 0, dd = 0;
+        const hRows = day.hours.map(x => {
+          dc += x.count; dd += x.durMs;
+          return [x.label, String(x.count), (x.durMs / 1000).toFixed(1)];
+        });
+        blocks.push(makeStatsTableBlock(mctx, W, M, CW, `${day.date} 按小时报警`,
+          ["时间段", "整线报警总数", "累计时长(s)"], hRows,
+          {
+            colFracs: [0.4, 0.3, 0.3],
+            sumRow: hRows.length ? ["当日合计", String(dc), (dd / 1000).toFixed(1)] : null,
+            emptyText: "暂无报警触发记录",
+          }));
+      }
       const trig = s.perCh.filter(x => x.count > 0 || x.active);
       const chRows = trig.map((x, i) => [
         String(i + 1), x.station, x.label + (x.active ? " [报警中]" : ""), x.var,
@@ -3940,7 +4088,7 @@ function renderSettings() {
       st.channels.push({
         id: `${st.name || "ST"}.ch${idx}_${Date.now() % 100000}`,
         var: "", member: "", type: "lift",
-        label: "新通道", labels: ["0", "1"], ctEdge: "", ctRole: "", workRole: "",
+        label: "新通道", labels: ["0", "1"], ctEdge: "", ctRole: "", workRole: "none",
       });
       renderSettings();
     };
@@ -3955,7 +4103,7 @@ function renderSettings() {
     const tab = document.createElement("table");
     tab.className = "chtab";
     tab.innerHTML = `<tr><th style="width:22px"></th><th>显示名</th><th>GVL 变量名</th>
-      <th style="width:88px">成员</th><th style="width:32px"></th><th style="width:120px">开始/结束</th><th style="width:56px">启用</th><th style="width:40px"></th></tr>`;
+      <th style="width:88px">成员</th><th style="width:32px"></th><th style="width:120px">工作/等待</th><th style="width:56px">启用</th><th style="width:40px"></th></tr>`;
     (st.channels || []).forEach((ch, chIdx) => {
       if (ch.type === "alarm" || ch.workRole === "alarm") return; // 报警在「报警配置」页管理
       const tr = document.createElement("tr");
@@ -4032,10 +4180,13 @@ function renderSettings() {
 
       const tdRole = document.createElement("td");
       const roleSel = document.createElement("select");
-      for (const [val, txt] of [["", "无"], ["start", "开始工作"], ["end", "结束工作"]]) {
+      // 显示名：无 / 工作 / 等待；存储值 none / start / end（兼容现有配置、日志、报表）。
+      // 旧配置空值按 id 后缀/成员名推断显示；选「无」显式存 none。
+      const curRole = (ch.workRole === "none") ? "none" : (chWorkRole(ch) || "none");
+      for (const [val, txt] of [["none", "无"], ["start", "工作"], ["end", "等待"]]) {
         const o = document.createElement("option");
         o.value = val; o.textContent = txt;
-        if ((ch.workRole || chWorkRole(ch)) === val) o.selected = true;
+        if (curRole === val) o.selected = true;
         roleSel.appendChild(o);
       }
       roleSel.onchange = () => {

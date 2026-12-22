@@ -3,8 +3,9 @@
 
 数据来源：logs/events-YYYY-MM-DD.log（保留期全量）
 口径与前端统计页一致：
-  周期 = WP_Done 上升沿(开始) → HP_Done 上升沿(结束) 之间的用时（秒）
-  过滤：开始→结束 < minCycleSec 或 上次结束→本次开始 < minCycleSec 的周期不计入（报表不含被忽略周期）
+  工作 = 工作通道 TRUE 且 等待通道 FALSE；等待通道 TRUE（不管工作通道是否为 TRUE）或 双 OFF 均算等待
+  周期 = 一个完整工作段的用时（秒）；等待 = 上一次工作段结束 → 下一次工作段开始
+  过滤：工作段用时 < minCycleSec 或 上次结束→本次开始 < minCycleSec 的周期不计入（报表不含被忽略周期）
 """
 import io
 import json
@@ -236,9 +237,11 @@ def summarize(vals):
 
 
 def _work_role(ch):
-    """通道工作角色：start=开始工作 / end=结束工作。
-    优先 workRole；其次按通道 id 后缀（.startN / .endN）；最后按成员名兼容（WP_Done / HP_Done）。"""
+    """通道工作角色：start=工作（工作通道）/ end=等待（等待通道）/ none=无（显式不参与配对与统计）。
+    优先 workRole；空值按旧规则兼容：id 后缀（.startN / .endN）→ 成员名（WP_Done / HP_Done）。"""
     r = ch.get("workRole")
+    if r == "none":
+        return ""
     if r in ("start", "end"):
         return r
     m = re.search(r"\.(start|end)\d+$", str(ch.get("id") or ""), re.IGNORECASE)
@@ -259,7 +262,7 @@ def _pair_key(station, ch):
 
 
 def station_cylinders(cfg):
-    """按站提取通道组（开始/结束通道配对，与前端合并轨逻辑一致）。返回 {station: [(idx, label, var, up_id, dn_id), ...]}"""
+    """按站提取通道组（工作/等待通道配对，与前端合并轨逻辑一致）。返回 {station: [(idx, label, var, up_id, dn_id), ...]}"""
     out = {}
     for st in cfg.get("stations", []):
         sname = st.get("name")
@@ -285,33 +288,59 @@ def station_cylinders(cfg):
     return out
 
 
+def _cyl_state_events(work_evs, wait_evs, work_base, wait_base):
+    """按电平合并一个气缸的工作/等待通道，返回状态跳变列表 [(ts_ms, 0|1), ...]（与页面 mergeCylRaw 一致）。
+
+    口径：工作 = 工作通道 TRUE 且 等待通道 FALSE → 1；
+          等待通道 TRUE（不管工作通道是否为 TRUE）或 双 OFF → 0（等待）。
+    对两通道全部跳变（上升+下降沿）与初始状态求 state = work && !wait，只输出真实状态变化；
+    同一毫秒的跳变合并后再求状态（等待优先）。
+    work_evs / wait_evs: [(ts_ms, 0|1), ...]，按时间升序。
+    """
+    evs = [(ts, 0, 1 if v else 0) for ts, v in work_evs] + [(ts, 1, 1 if v else 0) for ts, v in wait_evs]
+    evs.sort(key=lambda x: (x[0], x[1]))
+    w = 1 if work_base else 0
+    q = 1 if wait_base else 0
+    st = 1 if (w and not q) else 0
+    out = []
+    i, n = 0, len(evs)
+    while i < n:
+        t = evs[i][0]
+        while i < n and evs[i][0] == t:
+            if evs[i][1] == 0:
+                w = evs[i][2]
+            else:
+                q = evs[i][2]
+            i += 1
+        ns = 1 if (w and not q) else 0
+        if ns != st:
+            out.append((t, ns))
+            st = ns
+    return out
+
+
 def collect_cycles(cfg, logstore):
-    """从保留期全部日志计算有效周期列表（已按过滤规则剔除短周期；用时/等待已扣除休息时段）。"""
+    """从保留期全部日志计算有效周期列表（已按过滤规则剔除短周期；用时/等待已扣除休息时段）。
+    周期口径（与页面一致）：工作通道 TRUE 且 等待通道 FALSE 为工作；等待通道 TRUE 或双 OFF 为等待；
+    一个完整工作段 = 1 个周期（= 1 件）；等待 = 上一工作段结束 → 下一工作段开始。"""
     min_sec = float((cfg.get("stats") or {}).get("minCycleSec", 2))
     breaks = parse_breaks(cfg)
     events, baseline = logstore.load_since(0)
     off_spans = collect_off_spans(cfg, events, baseline)
-    rises = defaultdict(list)  # ch_id -> [ts_ms(val==1), ...]
+    ev_by_ch = defaultdict(list)  # ch_id -> [(ts_ms, 0|1), ...]
     for ts, ch, val in events:
-        if val == 1:
-            rises[ch].append(ts)
+        ev_by_ch[ch].append((ts, 1 if val else 0))
 
     cycles = []
     cyls_map = station_cylinders(cfg)
     for st in cfg.get("stations", []):
         sname = st.get("name")
         for idx, label, var, up_id, dn_id in cyls_map.get(sname, []):
-            ups = rises.get(up_id, [])
-            dns = rises.get(dn_id, [])
-            i = j = 0
-            seq = []
-            while i < len(ups) or j < len(dns):
-                if i < len(ups) and (j >= len(dns) or ups[i] <= dns[j]):
-                    seq.append((ups[i], 1))
-                    i += 1
-                else:
-                    seq.append((dns[j], 0))
-                    j += 1
+            # up_id = 工作通道（start），dn_id = 等待通道（end）
+            seq = _cyl_state_events(
+                ev_by_ch.get(up_id, []), ev_by_ch.get(dn_id, []),
+                baseline.get(up_id, 0), baseline.get(dn_id, 0),
+            )
             pending_rise = None
             pending_gap = None
             prev_fall = None
@@ -506,10 +535,10 @@ def build_workbook(cfg, cycles, logstore):
         r = put_kv(ws, r, "数据时间范围", f"{_fmt_ts(cycles[0]['rise'])} ~ {_fmt_ts(cycles[-1]['fall'])}")
     else:
         r = put_kv(ws, r, "数据时间范围", "无有效周期")
-    r = put_kv(ws, r, "周期定义", "开始工作通道上升沿（如 WP_Done↑）→ 结束工作通道上升沿（如 HP_Done↑）的用时（秒）；每完成一次 = 生产 1 件")
-    r = put_kv(ws, r, "产量定义", "每完成一次 开始→结束 记为 1 件（= 有效周期数）")
-    r = put_kv(ws, r, "等待时间定义", "上一次结束工作（如 HP_Done↑）→ 下一次开始工作（如 WP_Done↑）的间隔（秒）；首次开始无等待")
-    r = put_kv(ws, r, "过滤规则", f"开始→结束 < {min_sec}s 或 上次结束→本次开始 < {min_sec}s 的周期不计入")
+    r = put_kv(ws, r, "周期定义", "工作 = 工作通道 TRUE 且 等待通道 FALSE；等待通道 TRUE（不管工作通道是否为 TRUE）或 双 OFF 均算等待。一个完整工作段用时（秒）= 1 个周期；每完成一次 = 生产 1 件")
+    r = put_kv(ws, r, "产量定义", "每完成一个完整工作段记为 1 件（= 有效周期数）")
+    r = put_kv(ws, r, "等待时间定义", "上一次工作段结束 → 下一次工作段开始的间隔（= 等待时段：等待通道 TRUE 或双 OFF，秒）；首次开始无等待")
+    r = put_kv(ws, r, "过滤规则", f"工作段用时 < {min_sec}s 或 上次结束→本次开始 < {min_sec}s 的周期不计入")
     breaks_list = cfg.get("breaks") if isinstance(cfg.get("breaks"), list) else DEFAULT_BREAKS
     break_text = ", ".join(
         (f"{b}" if isinstance(b, str) else f"{b.get('start', '')}-{b.get('end', '')}")
@@ -660,7 +689,7 @@ def build_workbook(cfg, cycles, logstore):
     ws_p = wb.create_sheet("产量统计")
     names_all = [s["name"] for s in stations]
     r = 1
-    ws_p.cell(row=r, column=1, value="产量统计（每完成一次 开始→结束 = 1 件）").font = SECTION_FONT
+    ws_p.cell(row=r, column=1, value="产量统计（每完成一个完整工作段 = 1 件）").font = SECTION_FONT
     r += 1
     day_mat = defaultdict(lambda: defaultdict(int))
     for c in cycles:
@@ -703,7 +732,7 @@ def build_workbook(cfg, cycles, logstore):
     # ================= Sheet 等待时间统计 =================
     ws_w = wb.create_sheet("等待时间统计")
     r = 1
-    ws_w.cell(row=r, column=1, value="等待时间统计（上一次结束 → 下一次开始，秒）").font = SECTION_FONT
+    ws_w.cell(row=r, column=1, value="等待时间统计（非工作时段：上一次工作结束 → 下一次开始，秒；等待通道 TRUE 或双 OFF 均算等待）").font = SECTION_FONT
     r += 1
     h_w = ["站点", "通道", "变量名", "等待次数", "平均(s)", "中位(s)", "P90(s)", "P95(s)",
            "最大(s)", "最小(s)", "标准差(s)", "最近一次等待(s)", "最近一次等待开始(结束时间)"]
@@ -962,6 +991,37 @@ def build_workbook(cfg, cycles, logstore):
             round(max(0.0, (e_ms - s_ms) / 1000.0), 1),
             "进行中" if sp["active"] else "已结束",
         ], numfmt="0.0")
+    r += 1
+
+    # 按小时报警汇总（保留期全量）：触发次数记在触发时刻所在小时；累计时长按与小时区间重叠切分
+    ws_a.cell(row=r, column=1, value="按小时报警汇总（保留期全量）").font = SECTION_FONT
+    r += 1
+    r = put_header(ws_a, r, ["小时", "整线报警触发次数", "累计时长(s)"])
+    hourly_cnt = defaultdict(int)
+    hourly_dur = defaultdict(float)
+    for a in alarm_stats:
+        for sp in a["spans"]:
+            s_ms, e_ms = sp["s"], sp["e"]
+            if sp["triggered"]:
+                hourly_cnt[_hour_key(s_ms)] += 1
+            t = s_ms
+            while t < e_ms:
+                dt = datetime.fromtimestamp(t / 1000.0).replace(minute=0, second=0, microsecond=0)
+                seg_end = min(e_ms, int(dt.timestamp() * 1000) + 3600000)
+                if seg_end <= t:
+                    break
+                hourly_dur[_hour_key(t)] += (seg_end - t) / 1000.0
+                t = seg_end
+    hour_keys = sorted(k for k in (set(hourly_cnt) | set(hourly_dur))
+                       if hourly_cnt.get(k, 0) > 0 or hourly_dur.get(k, 0.0) > 0)
+    for hk in hour_keys:
+        r = put_row(ws_a, r, [hk, hourly_cnt.get(hk, 0), round(hourly_dur.get(hk, 0.0), 1)], numfmt="0.0")
+    if hour_keys:
+        r = put_row(ws_a, r, [
+            "合计",
+            sum(hourly_cnt.get(k, 0) for k in hour_keys),
+            round(sum(hourly_dur.get(k, 0.0) for k in hour_keys), 1),
+        ], numfmt="0.0")
     set_widths(ws_a, [16, 10, 26, 34, 16, 10, 12, 12, 12, 23, 10])
     ws_a.auto_filter.ref = None
     if st_alarm and any(x["count"] > 0 for x in st_alarm) and last_a_st > hdr_a_st:
@@ -988,7 +1048,7 @@ def build_workbook(cfg, cycles, logstore):
     r = put_header(ws6, 2, ["站点", "IP", "通道", "变量名", "成员信号", "工作角色"])
     for st in cfg.get("stations", []):
         for ch in st.get("channels", []):
-            role_txt = {"start": "开始工作", "end": "结束工作"}.get(_work_role(ch), "")
+            role_txt = {"start": "工作", "end": "等待"}.get(_work_role(ch), "无")
             r = put_row(ws6, r, [
                 st.get("name"), st.get("ip"), ch.get("label") or "", ch.get("var") or "",
                 ch.get("member") or "", role_txt,
