@@ -28,6 +28,10 @@
 | **OEE 统计** | **报警统计** |
 | ![OEE 统计](docs/images/stats-oee.png) | ![报警统计](docs/images/stats-alarm.png) |
 
+**报警统计 · 按小时报警（点 ▸ 展开该小时各站报警明细）**
+
+![按小时报警 - 展开各站报警明细](docs/images/stats-alarm-hourly.png)
+
 ### 配置与权限
 
 | 配置弹窗 | 修改配置需登录 |
