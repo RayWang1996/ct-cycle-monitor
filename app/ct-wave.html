@@ -1838,6 +1838,21 @@ function computeExportRange(mode, dateKey) {
   return { start: S.viewStart, end: S.viewEnd, label: "当前视野" };
 }
 
+/* 上线站 / 下线站：按主图通道顺序自动确定——第一个有主图行的站 = 上线站，最后一个有主图行的站 = 下线站。
+   与主图行顺序一致（配置中的站点顺序 + 站内通道顺序）；跳过无主图行的通道（报警 / 运行时长 / 已禁用）；
+   不受顶部「站点筛选」影响（筛选只是查看视图，不改变整线指标） */
+function lineEndStations() {
+  const stations = (S.cfg && S.cfg.stations) || [];
+  let first = null, last = null;
+  for (const st of stations) {
+    const hasRow = (st.channels || []).some(ch => !chDisabled(ch) && ch.type !== "worktime" && ch.type !== "alarm");
+    if (!hasRow) continue;
+    if (first === null) first = st.name;
+    last = st.name;
+  }
+  return { online: first, offline: last };
+}
+
 /* 指定日期的整线指标（与顶部工具栏同口径），用于导出图片顶部信息 */
 function computeDayLineMetrics(dateKey) {
   const dk = dateKey || todayKey();
@@ -1846,10 +1861,9 @@ function computeDayLineMetrics(dateKey) {
   const lineCfg = (S.cfg && S.cfg.line) || {};
   const ideal = Number(lineCfg.idealCycleSec) > 0 ? Number(lineCfg.idealCycleSec) : 360;
   const yieldPct = (typeof lineCfg.yieldPct === "number") ? lineCfg.yieldPct : 100;
-  const onSt = lineCfg.onlineStation || "A1";
-  const offSt = lineCfg.offlineStation || "L";
-  const online = (m[onSt] && m[onSt].output) || 0;
-  const offline = (m[offSt] && m[offSt].output) || 0;
+  const ends = lineEndStations();
+  const online = (m[ends.online] && m[ends.online].output) || 0;
+  const offline = (m[ends.offline] && m[ends.offline].output) || 0;
   const wr = computeWorkSecondsForDay(dk, false);
   const workSec = wr === null ? null : wr.totalSec;
   const theo = (workSec !== null && ideal > 0) ? workSec / ideal : 0;
@@ -1861,6 +1875,7 @@ function computeDayLineMetrics(dateKey) {
   }
   return {
     online, offline, workSec, oeeTxt,
+    onlineStation: ends.online, offlineStation: ends.offline,
     workHoursTxt: workSec === null ? "--" : (workSec / 3600).toFixed(2),
     bottleneckTxt: bName ? `${bName}（${bMean.toFixed(1)}s）` : "--",
   };
@@ -2424,11 +2439,10 @@ function updateLineMetrics() {
   const lineCfg = S.cfg.line || {};
   const ideal = Number(lineCfg.idealCycleSec) > 0 ? Number(lineCfg.idealCycleSec) : 360;
   const yieldPct = (typeof lineCfg.yieldPct === "number") ? lineCfg.yieldPct : 100;
-  const onSt = lineCfg.onlineStation || "A1";
-  const offSt = lineCfg.offlineStation || "L";
-  const online = (m[onSt] && m[onSt].output) || 0;
-  const offline = (m[offSt] && m[offSt].output) || 0;
-  // 全天总工时：今日 L 站 HMIboxPB.WorklampPB = TRUE 的累计时长（不可手动修改）
+  const ends = lineEndStations();
+  const online = (m[ends.online] && m[ends.online].output) || 0;
+  const offline = (m[ends.offline] && m[ends.offline].output) || 0;
+  // 全天总工时：今日运行时长统计信号（默认 L 站 HMIboxPB.WorklampPB）= TRUE 的累计时长（不可手动修改）
   const workSec = computeWorkSecondsToday();
   const theo = (workSec !== null && ideal > 0) ? workSec / ideal : 0;
   let oeeText = "--";
@@ -2449,7 +2463,7 @@ function updateLineMetrics() {
   document.getElementById("mBottleneck").textContent = bName ? `${bName}（${bMean.toFixed(1)}s）` : "--";
   const oeeBox = document.getElementById("mOeeBox");
   if (oeeBox) {
-    oeeBox.title = `OEE = 下线数量 ${offline} ÷ (运行时长 ${workSec === null ? "--" : fmtDuration(workSec)} ÷ 理论节拍 ${ideal}s) × 良率 ${yieldPct}%`
+    oeeBox.title = `OEE = 下线数量 ${offline}（下线站 ${ends.offline || "--"}） ÷ (运行时长 ${workSec === null ? "--" : fmtDuration(workSec)} ÷ 理论节拍 ${ideal}s) × 良率 ${yieldPct}%`
       + `（理论节拍/良率可在配置中设置）`;
   }
   refreshAlarmIndicator();
@@ -3163,7 +3177,7 @@ function computeHourlyOee(dates) {
   const lineCfg = (S.cfg && S.cfg.line) || {};
   const ideal = Number(lineCfg.idealCycleSec) > 0 ? Number(lineCfg.idealCycleSec) : 360;
   const yieldPct = (typeof lineCfg.yieldPct === "number") ? lineCfg.yieldPct : 100;
-  const offSt = lineCfg.offlineStation || "L";
+  const offSt = lineEndStations().offline;
   const completions = computeStationCompletions();
   const offCyls = completions[offSt] || [];
   const countIn = (cyl, a, b) => {
